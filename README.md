@@ -1,0 +1,416 @@
+# Mail Gateway
+
+Mail Gateway is a Go service that exposes SMTP, IMAP, POP3, and an internal
+HTTP API. It does not store mailboxes or messages: each email address is routed
+to a subscribed service, which owns the mailbox data and implements the
+authentication and mailbox operations.
+
+The HTTP API also sends outgoing messages through OCI Email Delivery. Each
+outgoing API request contains its own SMTP or OCI HTTP configuration and is
+restricted to one recipient.
+
+## Architecture
+
+```text
+SMTP client ──SMTP/STARTTLS or SMTPS──> Mail Gateway
+                                             │
+                                             └── POST {operation,data} ──> subscriber inbound_url
+
+IMAP client ──IMAP/STARTTLS or IMAPS──> Mail Gateway
+                                             ├── POST AUTHENTICATE ─────> subscriber auth_url
+                                             └── POST mailbox operation ─> subscriber mailbox_url
+
+POP3 client ──POP3/STLS or POP3S──────> Mail Gateway
+                                             ├── POST AUTHENTICATE ─────> subscriber auth_url
+                                             └── POST mailbox operation ─> subscriber mailbox_url
+
+Internal service ──HTTP API───────────> Mail Gateway ──OCI SMTP or signed OCI HTTP──> recipient
+```
+
+Subscriptions are kept in a local JSON file. The first registered matching
+Go regular expression wins when patterns overlap. The gateway has no fixed
+subscription-count limit.
+
+## Requirements
+
+- Go `1.26.8` or a compatible later release
+- A TLS certificate and private key if SMTPS, IMAPS, POP3S, STARTTLS, or STLS are required
+- An OCI Email Delivery account and an approved sender for outbound mail
+- Docker only if building or running the container image
+
+## Run locally
+
+TLS is optional. When both TLS files are available, the gateway enables the
+secure listeners and STARTTLS/STLS. If neither file is configured or both are
+absent, it starts without the secure listeners and logs a warning. A partial
+configuration or invalid certificate is an error. For local testing, provide
+the files and configure non-privileged ports:
+
+```sh
+export TLS_CERT_FILE="$PWD/certs/server.crt"
+export TLS_KEY_FILE="$PWD/certs/server.key"
+export SUBSCRIPTIONS_FILE="$PWD/subscriptions.json"
+export HTTP_API_ADDR=":8080"
+export SMTP_ADDR=":2525"
+export SMTPS_ADDR=":2465"
+export IMAP_ADDR=":2143"
+export IMAPS_ADDR=":2993"
+export POP3_ADDR=":2110"
+export POP3S_ADDR=":2995"
+export GIN_MODE=release
+
+go run ./cmd/mail-gateway
+```
+
+The service fails at startup if only one TLS file exists, either supplied file
+is invalid, or the subscriptions file cannot be read. An absent subscriptions
+file starts an empty registry; the file is created when the first subscription
+is added.
+Alternatively, copy `.env.example` to `.env`, edit the paths, and export the
+values before running `make run`:
+
+```sh
+cp .env.example .env
+set -a
+. ./.env
+set +a
+make run
+```
+
+## Configuration
+
+| Environment variable | Default | Description |
+|---|---:|---|
+| `TLS_CERT_FILE` | unset | Optional TLS certificate; Docker image default: `/run/secrets/tls.crt` |
+| `TLS_KEY_FILE` | unset | Optional TLS private key; Docker image default: `/run/secrets/tls.key` |
+| `SUBSCRIPTIONS_FILE` | `subscriptions.json` | JSON file used to persist subscriptions |
+| `HTTP_API_ADDR` | `:8080` | Plain HTTP API bind address |
+| `SUBSCRIPTION_API_ADDR` | — | Legacy fallback for `HTTP_API_ADDR` |
+| `SMTP_ADDR` | `:25` | SMTP with STARTTLS |
+| `SMTPS_ADDR` | `:465` | SMTP over implicit TLS |
+| `IMAP_ADDR` | `:143` | IMAP with STARTTLS |
+| `IMAPS_ADDR` | `:993` | IMAP over implicit TLS |
+| `POP3_ADDR` | `:110` | POP3 with STLS |
+| `POP3S_ADDR` | `:995` | POP3 over implicit TLS |
+| `SMTP_DOMAIN` | `mail-gateway` | SMTP server greeting domain |
+| `GIN_MODE` | Gin default | Set to `release` for production logging |
+
+The management and send APIs deliberately have no authentication. Bind the
+HTTP API only on the private service network and enforce that boundary with
+network security rules. Do not publish it to the Internet: outbound send
+requests carry OCI private-key material or SMTP passwords. The protocol
+listeners use TLS independently of the HTTP API.
+
+## HTTP API
+
+All API routes use plain HTTP and require no bearer token:
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/healthz` | Liveness check; returns `204` |
+| `GET` | `/v1/subscriptions` | List configured subscriptions |
+| `POST` | `/v1/subscriptions` | Register a subscription |
+| `DELETE` | `/v1/subscriptions/{id}` | Remove a subscription |
+| `POST` | `/v1/send` | Send one outgoing email |
+
+JSON request bodies are size-limited, reject unknown fields, and must contain
+exactly one JSON value.
+
+### Subscription management
+
+Create a subscription with the three callback URLs:
+
+```sh
+curl -X POST http://127.0.0.1:8080/v1/subscriptions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "id": "billing",
+    "pattern": "^[^@]+@test\\.com$",
+    "inbound_url": "http://billing.internal/mail/inbound",
+    "auth_url": "http://billing.internal/mail/auth",
+    "mailbox_url": "http://billing.internal/mailbox"
+  }'
+```
+
+The pattern is a Go regular expression, so `^*.@test\.com$` is invalid: `*`
+must follow an expression. Use `^[^@]+@test\.com$` for addresses at
+`test.com`, or `^.*@test\.com$` if empty local parts should also match.
+Subscription IDs must be unique. Callback URLs must be absolute HTTP or HTTPS
+URLs. Changes are persisted atomically.
+
+`GET /v1/subscriptions` returns the subscription list as JSON.
+`DELETE /v1/subscriptions/billing` removes the subscription with ID `billing`.
+The registry chooses the earliest registered matching subscription.
+
+### Outbound email
+
+Send exactly one message to exactly one `to` address. At least one of `text`
+or `html` is required. The gateway does not support CC, BCC, attachments, or
+multiple recipients. The response body contains only a `success` boolean:
+
+- `200 {"success": true}`: accepted by OCI Email Delivery.
+- `400 {"success": false}`: invalid JSON or message/configuration.
+- `502 {"success": false}`: sending failed or timed out.
+
+The API accepts `method` values `smtp` and `http`. The `config` object contains
+the corresponding `smtp` or `http` settings; `data` contains the message.
+
+#### SMTP transport
+
+The SMTP transport only connects to an OCI Email Delivery endpoint of the
+form `smtp.email.<region>.oci.oraclecloud.com`, on port `587`, and requires
+STARTTLS before SMTP authentication:
+
+```json
+{
+  "method": "smtp",
+  "config": {
+    "smtp": {
+      "host": "smtp.email.eu-frankfurt-1.oci.oraclecloud.com",
+      "port": 587,
+      "username": "OCI SMTP username",
+      "password": "OCI SMTP credential"
+    }
+  },
+  "data": {
+    "from": "notifications@example.com",
+    "to": "alice@example.net",
+    "subject": "Hello",
+    "text": "Plain-text content",
+    "html": "<p>HTML content</p>"
+  }
+}
+```
+
+#### OCI HTTP transport
+
+The HTTP transport uses the OCI Email Delivery Submission API and the official
+OCI Go SDK. The SDK signs the request with the API key described by the
+tenancy, user, region, fingerprint, and PEM private key. The `from` address
+must be an approved sender in `compartment_ocid`.
+
+```json
+{
+  "method": "http",
+  "config": {
+    "http": {
+      "tenancy_ocid": "ocid1.tenancy.oc1..example",
+      "user_ocid": "ocid1.user.oc1..example",
+      "region": "eu-frankfurt-1",
+      "fingerprint": "00:11:22:33:44:55:66:77",
+      "private_key": "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+      "private_key_passphrase": "",
+      "compartment_ocid": "ocid1.compartment.oc1..example"
+    }
+  },
+  "data": {
+    "from": "notifications@example.com",
+    "to": "alice@example.net",
+    "subject": "Hello",
+    "text": "Plain-text content",
+    "html": "<p>HTML content</p>"
+  }
+}
+```
+
+The private key is PEM text. In JSON, encode each newline as `\n`; the JSON
+decoder converts those escapes to newlines before the OCI SDK reads the key.
+Use `private_key_passphrase` only for an encrypted private key. Credentials
+are supplied per request and are not written to the subscription file.
+OCI submissions are not automatically retried, to avoid duplicate messages
+when the result of a previous submission is uncertain.
+
+## Subscriber callback contract
+
+Every callback is an HTTP `POST` with exactly two top-level fields:
+`operation` and `data`. The selected subscription determines which URL
+receives the callback. Subscriber services should use HTTPS where available,
+validate input, and never log authentication passwords or message content.
+
+### Authentication callback
+
+The gateway sends `operation: "AUTHENTICATE"` to `auth_url`:
+
+```json
+{
+  "operation": "AUTHENTICATE",
+  "data": {
+    "protocol": "imap",
+    "email": "alice@example.com",
+    "username": "alice@example.com",
+    "password": "secret"
+  }
+}
+```
+
+`protocol` is `imap` or `pop3`. Return HTTP `200` and
+`{"authenticated": true}` to accept the credentials. Return
+`{"authenticated": false}` or HTTP `401`/`403` to reject them. Other
+non-2xx statuses are treated as backend failures.
+
+### SMTP inbound callback
+
+For each recipient, the gateway sends `operation: "DELIVER"` to
+`inbound_url`:
+
+```json
+{
+  "operation": "DELIVER",
+  "data": {
+    "protocol": "smtp",
+    "message_id": "gateway-generated-id",
+    "sender": "sender@example.net",
+    "recipient": "alice@example.com",
+    "raw_message": "U3ViamVjdDogSGVsbG8NCg0K..."
+  }
+}
+```
+
+`raw_message` contains the RFC 5322 message bytes, base64-encoded by JSON.
+Return HTTP `200` with `{"accepted": true}` to accept the message. Reject it
+with `{"accepted": false, "message": "reason"}`. An explicit rejection maps to
+SMTP `550`; temporary backend failures map to SMTP `451`.
+
+One stable `message_id` is used for all recipients in the same SMTP
+transaction. Subscribers should deduplicate by `(message_id, recipient)`: an
+earlier recipient may already have accepted the message when a later
+recipient fails and the sending client retries.
+
+### IMAP and POP3 mailbox callbacks
+
+Mailbox operations go to `mailbox_url`. The operation name is at the top
+level; protocol, email identity, and operation-specific parameters are inside
+`data`:
+
+```json
+{
+  "operation": "SELECT",
+  "data": {
+    "protocol": "imap",
+    "email": "alice@example.com",
+    "mailbox": "INBOX",
+    "read_only": false
+  }
+}
+```
+
+For a successful operation, return HTTP `200` with
+`{"ok": true, "data": {...}}`. If an operation has no result, `data` may be
+omitted. For an application-level failure, return
+`{"ok": false, "error": "reason"}`. Non-2xx HTTP responses are treated as
+backend errors.
+
+All model keys use `snake_case`; binary message fields are base64-encoded
+byte slices. IMAP option and criteria keys use the names below.
+
+#### IMAP operations
+
+| Operation | Request `data` | Response `data` |
+|---|---|---|
+| `LIST` | `reference`, `patterns`, `options` | `mailboxes`: `{name, delimiter, attributes, status}` |
+| `SELECT` | `mailbox`, `read_only` | `flags`, `permanent_flags`, `num_messages`, `first_unseen_seq_num`, `num_recent`, `uid_next`, `uid_validity`, `read_only` |
+| `STATUS` | `mailbox`, `options` | Requested status fields, including `num_messages`, `uid_next`, `uid_validity`, `num_unseen`, `size` |
+| `CREATE`, `DELETE`, `SUBSCRIBE`, `UNSUBSCRIBE` | `mailbox` | No result |
+| `RENAME` | `mailbox`, `new_name` | No result |
+| `APPEND` | `mailbox`, `flags`, `internal_date`, `raw_message` | `uid_validity`, `uid` |
+| `SEARCH` | `mailbox`, `criteria`, `options`, `uid` | `numbers`, `min`, `max`, `count`, `mod_seq` |
+| `FETCH` | `mailbox`, `number_set`, `uid`, `options` | `messages`: `{sequence_number, uid, flags, internal_date, raw_message}` |
+| `STORE` | `mailbox`, `number_set`, `uid`, `operation`, `silent`, `flags`, `unchanged_since` | No result |
+| `COPY` | `mailbox`, `destination`, `number_set` | `uid_validity`, `source_uids`, `dest_uids` |
+| `EXPUNGE` | `mailbox`, `uids` | `sequence_numbers` |
+| `POLL` | `mailbox`, `allow_expunge` | `updates` |
+
+`number_set` and `uids` use IMAP number-set syntax, for example `"1:4"` or
+`"2,5"`. `STORE.operation` is `set`, `add`, or `delete`. `POLL` updates use
+type `expunge`, `flags`, `exists`, `recent`, or `mailbox_flags`, with
+corresponding `sequence_number`, `uid`, `flags`, or `count` fields.
+
+Search criteria include `seq_num`, `uid`, `since`, `before`, `sent_since`,
+`sent_before`, `header`, `body`, `text`, `flag`, `not_flag`, `larger`,
+`smaller`, `not`, and `or`. Fetch options include `envelope`, `flags`,
+`internal_date`, `rfc822_size`, `uid`, `body_structure`, and body-section
+selectors.
+
+#### POP3 operations
+
+| Operation | Request `data` | Response `data` |
+|---|---|---|
+| `STAT` | No operation-specific fields | `count`, `size` |
+| `LIST`, `UIDL` | Optional `id` | `messages`: `{id, uid, size}` |
+| `RETR` | `id` | `message`: `{id, uid, size, raw}` |
+| `TOP` | `id`, `lines` | `message`: `{id, uid, size, raw}` |
+| `RSET`, `NOOP` | No operation-specific fields | No result |
+| `QUIT` | `deleted_ids` | No result |
+
+Deletion marks are local to the POP3 session. The gateway sends them together
+on `QUIT`, so the subscriber can apply the deletions as one transaction.
+`RSET` clears the pending marks. The `raw` message content is base64-encoded.
+
+## Build, test, and code quality
+
+```sh
+make fmt
+make test
+make vet
+make build
+```
+
+Equivalent Go commands are `gofmt -w cmd internal`, `go test -race ./...`,
+`go vet ./...`, and `go build -o bin/mail-gateway ./cmd/mail-gateway`.
+`make tidy` runs `go mod tidy`.
+
+## Docker Compose and Swarm
+
+Build the image before starting a single-node deployment:
+
+```sh
+make docker-build
+docker compose -f compose.yaml up -d
+```
+
+For Docker Swarm, deploy the stack:
+
+```sh
+docker stack deploy -c compose.yaml mail-gateway
+```
+
+The base Compose file publishes SMTP, IMAP, and POP3, but does not publish the
+HTTP API. The API is available to services attached to the `mail-gateway-private`
+overlay network at `http://mail-gateway:8080`. Attach subscriber services to
+that network; do not publish the API to the Internet. In Swarm, the named
+subscription volume is local to the node running the task. Use a shared volume
+driver or constrain the service to a node with persistent storage if it must
+survive rescheduling to another node.
+
+Without certificate files, the secure listeners and TLS upgrades are disabled;
+protocol credentials are then unencrypted, so only use those listeners on a
+trusted network.
+To provide TLS in Swarm, place the certificate and key at
+`certs/server.crt` and `certs/server.key`, then deploy with the optional
+overlay:
+
+```sh
+docker stack deploy -c compose.yaml -c compose.tls.yaml mail-gateway
+```
+
+The overlay provisions the files as Swarm secrets and publishes SMTPS, IMAPS,
+and POP3S. Do not publish port `8080`; the container runs as UID/GID `10001`.
+For a multi-node Swarm, build and push the image to a registry, then set
+`MAIL_GATEWAY_IMAGE` to that registry image before deploying.
+
+## Project layout
+
+```text
+cmd/mail-gateway/      Process entry point and listener setup
+internal/api/          Gin routes and request validation
+internal/backend/      HTTP client for subscriber callbacks
+internal/delivery/     OCI HTTP and SMTP outbound delivery
+internal/imap/         IMAP server and subscriber operation mapping
+internal/pop3/         POP3 server and subscriber operation mapping
+internal/registry/     Subscription models, matching, and JSON persistence
+internal/smtp/         SMTP inbound server and subscriber delivery
+```
+
+Named data structures are kept in separate Go files, while methods and
+helpers remain grouped by responsibility within their package. Public and
+private functions are documented at their declaration.

@@ -1,0 +1,49 @@
+version: "3.8"
+
+services:
+  mail-gateway:
+    image: ${MAIL_GATEWAY_IMAGE:-mail-gateway:local}
+    environment:
+      HTTP_API_ADDR: ":8080"
+      SUBSCRIPTIONS_FILE: /var/lib/mail-gateway/subscriptions.json
+      SMTP_ADDR: ":2525"
+      IMAP_ADDR: ":2143"
+      POP3_ADDR: ":2110"
+      SMTPS_ADDR: ":2465"
+      IMAPS_ADDR: ":2993"
+      POP3S_ADDR: ":2995"
+      GIN_MODE: release
+    ports:
+      - target: 2525
+        published: 25
+        protocol: tcp
+        mode: ingress
+      - target: 2143
+        published: 143
+        protocol: tcp
+        mode: ingress
+      - target: 2110
+        published: 110
+        protocol: tcp
+        mode: ingress
+    expose:
+      - "8080"
+    volumes:
+      - mail-gateway-data:/var/lib/mail-gateway
+    networks:
+      private:
+        aliases:
+          - mail-gateway
+    deploy:
+      replicas: 1
+      restart_policy:
+        condition: on-failure
+
+volumes:
+  mail-gateway-data:
+
+networks:
+  private:
+    name: mail-gateway-private
+    driver: overlay
+    attachable: true

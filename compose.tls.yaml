@@ -1,0 +1,28 @@
+version: "3.8"
+
+services:
+  mail-gateway:
+    ports:
+      - target: 2465
+        published: 465
+        protocol: tcp
+        mode: ingress
+      - target: 2993
+        published: 993
+        protocol: tcp
+        mode: ingress
+      - target: 2995
+        published: 995
+        protocol: tcp
+        mode: ingress
+    secrets:
+      - source: tls-cert
+        target: tls.crt
+      - source: tls-key
+        target: tls.key
+
+secrets:
+  tls-cert:
+    file: ./certs/server.crt
+  tls-key:
+    file: ./certs/server.key

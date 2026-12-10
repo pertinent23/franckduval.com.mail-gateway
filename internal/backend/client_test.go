@@ -1,0 +1,163 @@
+package backend
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+// TestAuthenticatePostsCredentialsAndRejectsBadCredentials verifies the auth callback envelope and rejection behavior.
+func TestAuthenticatePostsCredentialsAndRejectsBadCredentials(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Errorf("decode auth payload: %v", err)
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var operation string
+		var data map[string]string
+		if err := json.Unmarshal(payload["operation"], &operation); err != nil {
+			t.Errorf("decode auth operation: %v", err)
+		}
+		if err := json.Unmarshal(payload["data"], &data); err != nil {
+			t.Errorf("decode auth data: %v", err)
+		}
+		if len(payload) != 2 || operation != "AUTHENTICATE" || len(data) != 4 ||
+			data["protocol"] != "imap" || data["email"] != "user@example.test" ||
+			data["username"] != "user@example.test" || data["password"] != "secret" {
+			t.Errorf("unexpected auth payload: %#v", payload)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"authenticated":false}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(0)
+	err := client.Authenticate(context.Background(), server.URL, "imap", "user@example.test", "user@example.test", "secret")
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Authenticate() error = %v, want %v", err, ErrUnauthorized)
+	}
+}
+
+// TestExecuteDecodesEnvelopeData checks mailbox request fields and response decoding.
+func TestExecuteDecodesEnvelopeData(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		var operation string
+		var data map[string]any
+		if err := json.Unmarshal(payload["operation"], &operation); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(payload["data"], &data); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload) != 2 || operation != "STATUS" || len(data) != 3 ||
+			data["protocol"] != "imap" || data["email"] != "user@example.test" ||
+			data["mailbox"] != "INBOX" {
+			t.Errorf("unexpected operation payload: %#v", payload)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"ok":true,"data":{"messages":7}}`))
+	}))
+	defer server.Close()
+
+	var result map[string]int
+	err := NewClient(0).Execute(context.Background(), server.URL, "imap", "user@example.test", "STATUS", map[string]string{
+		"mailbox": "INBOX",
+	}, &result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["messages"] != 7 {
+		t.Fatalf("messages = %d, want 7", result["messages"])
+	}
+}
+
+// TestExecuteRejectsMissingSuccessField rejects ambiguous subscriber responses.
+func TestExecuteRejectsMissingSuccessField(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{"data":{"messages":7}}`))
+	}))
+	defer server.Close()
+
+	err := NewClient(0).Execute(context.Background(), server.URL, "imap", "user@example.test", "STATUS", nil, nil)
+	if err == nil {
+		t.Fatal("Execute() accepted a response missing the ok field")
+	}
+}
+
+// TestExecuteRejectsMissingDataForResult requires result data when the caller expects it.
+func TestExecuteRejectsMissingDataForResult(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+
+	var result map[string]int
+	err := NewClient(0).Execute(context.Background(), server.URL, "pop3", "user@example.test", "STAT", nil, &result)
+	if err == nil {
+		t.Fatal("Execute() accepted a response missing required data")
+	}
+}
+
+// TestAuthenticateRejectsMalformedSuccessResponse rejects incomplete auth responses.
+func TestAuthenticateRejectsMalformedSuccessResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	err := NewClient(0).Authenticate(context.Background(), server.URL, "imap", "user@example.test", "user@example.test", "secret")
+	if err == nil || errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Authenticate() error = %v, want malformed-response error", err)
+	}
+}
+
+// TestDeliverRequiresExplicitDecision rejects a delivery response without acceptance.
+func TestDeliverRequiresExplicitDecision(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	_, err := NewClient(0).Deliver(context.Background(), server.URL, DeliveryRequest{Protocol: "smtp"})
+	if err == nil {
+		t.Fatal("Deliver() accepted a response missing the accepted field")
+	}
+}
+
+// TestDeliverUsesOperationDataEnvelope verifies the exact top-level callback shape.
+func TestDeliverUsesOperationDataEnvelope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload map[string]json.RawMessage
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload) != 2 || string(payload["operation"]) != `"DELIVER"` {
+			t.Errorf("unexpected top-level delivery envelope: %#v", payload)
+		}
+		var data DeliveryRequest
+		if err := json.Unmarshal(payload["data"], &data); err != nil {
+			t.Fatal(err)
+		}
+		if data.Protocol != "smtp" || data.Recipient != "user@example.test" {
+			t.Errorf("unexpected delivery data: %#v", data)
+		}
+		_, _ = writer.Write([]byte(`{"accepted":true}`))
+	}))
+	defer server.Close()
+
+	_, err := NewClient(0).Deliver(context.Background(), server.URL, DeliveryRequest{
+		Protocol: "smtp", Recipient: "user@example.test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,0 +1,20 @@
+# Local build products
+/bin/
+/mail-gateway
+/coverage.out
+
+# Local environment and secret material
+.env
+.env.*
+!.env.example
+/certs/
+*.pem
+*.key
+
+# Runtime subscription data
+/subscriptions.json
+
+# Editor and OS files
+.DS_Store
+.idea/
+.vscode/

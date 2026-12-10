@@ -1,0 +1,15 @@
+.git
+.gitignore
+.dockerignore
+.env
+.env.*
+!.env.example
+certs/
+*.pem
+*.key
+subscriptions.json
+coverage.out
+bin/
+**/*_test.go
+README.md
+docs/
