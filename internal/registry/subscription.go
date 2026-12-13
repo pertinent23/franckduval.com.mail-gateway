@@ -106,7 +106,7 @@ func emailMatchCandidates(email string) []string {
 	rawDomain := strings.TrimSuffix(email[at+1:], ".")
 	lowerDomain := strings.ToLower(rawDomain)
 
-	candidates := make([]string, 0, 4)
+	candidates := make([]string, 0, 8)
 	appendUnique := func(candidate string) {
 		for _, existing := range candidates {
 			if existing == candidate {
@@ -116,14 +116,29 @@ func emailMatchCandidates(email string) []string {
 		candidates = append(candidates, candidate)
 	}
 
-	if asciiDomain, err := idna.Lookup.ToASCII(lowerDomain); err == nil && asciiDomain != "" {
+	asciiDomain, asciiErr := idna.Lookup.ToASCII(lowerDomain)
+	unicodeDomain, unicodeErr := idna.Lookup.ToUnicode(lowerDomain)
+
+	if asciiErr == nil && asciiDomain != "" {
 		appendUnique(local + "@" + strings.ToLower(asciiDomain))
 	}
 	appendUnique(local + "@" + lowerDomain)
-	if unicodeDomain, err := idna.Lookup.ToUnicode(lowerDomain); err == nil && unicodeDomain != "" {
+	if unicodeErr == nil && unicodeDomain != "" {
 		appendUnique(local + "@" + strings.ToLower(unicodeDomain))
 	}
 	appendUnique(email)
+
+	// Fallback to lowercase local-part so mobile clients auto-capitalizing addresses
+	// still match lowercase subscription patterns such as ^[a-z0-9._%+-]+@domain$.
+	if lowerLocal := strings.ToLower(local); lowerLocal != local {
+		if asciiErr == nil && asciiDomain != "" {
+			appendUnique(lowerLocal + "@" + strings.ToLower(asciiDomain))
+		}
+		appendUnique(lowerLocal + "@" + lowerDomain)
+		if unicodeErr == nil && unicodeDomain != "" {
+			appendUnique(lowerLocal + "@" + strings.ToLower(unicodeDomain))
+		}
+	}
 	return candidates
 }
 

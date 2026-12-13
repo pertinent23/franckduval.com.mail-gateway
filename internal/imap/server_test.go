@@ -1,6 +1,7 @@
 package imapserver
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -311,13 +312,75 @@ func TestSelectAndStatusNormalizeZeroUIDMetadataToValidNonZeroNumbers(t *testing
 	if selected.UIDValidity != 1 || selected.UIDNext != 1 {
 		t.Fatalf("Select() UIDValidity=%d UIDNext=%d, want 1 and 1", selected.UIDValidity, selected.UIDNext)
 	}
-	status, err := client.Status("INBOX", &imap.StatusOptions{UIDNext: true, UIDValidity: true}).Wait()
+	allStatusOpts := &imap.StatusOptions{
+		NumMessages:    true,
+		UIDNext:        true,
+		UIDValidity:    true,
+		NumUnseen:      true,
+		NumDeleted:     true,
+		Size:           true,
+		AppendLimit:    true,
+		DeletedStorage: true,
+	}
+	status, err := client.Status("INBOX", allStatusOpts).Wait()
 	if err != nil {
-		t.Fatalf("Status() with zero subscriber UID metadata failed: %v", err)
+		t.Fatalf("Status() with omitted subscriber pointers failed: %v", err)
 	}
-	if status.UIDValidity != 1 || status.UIDNext != 1 {
-		t.Fatalf("Status() UIDValidity=%d UIDNext=%d, want 1 and 1", status.UIDValidity, status.UIDNext)
+	if status.UIDValidity != 1 || status.UIDNext != 1 ||
+		status.NumMessages == nil || *status.NumMessages != 0 ||
+		status.NumUnseen == nil || *status.NumUnseen != 0 ||
+		status.NumDeleted == nil || *status.NumDeleted != 0 ||
+		status.Size == nil || *status.Size != 0 ||
+		status.DeletedStorage == nil || *status.DeletedStorage != 0 ||
+		status.AppendLimit == nil || *status.AppendLimit != appendMaxBytes {
+		t.Fatalf("unexpected normalized Status() data: %#v", status)
 	}
+
+	mailboxes, err := client.List("", "*", &imap.ListOptions{ReturnStatus: allStatusOpts}).Collect()
+	if err != nil {
+		t.Fatalf("List(RETURN STATUS) with omitted subscriber pointers failed: %v", err)
+	}
+	if len(mailboxes) != 1 || mailboxes[0].Status == nil || mailboxes[0].Status.Mailbox != "INBOX" {
+		t.Fatalf("unexpected List(RETURN STATUS) result: %#v", mailboxes)
+	}
+
+	// Also verify raw IMAP4rev1 STATUS (... RECENT ...) and LIST RETURN (STATUS (... RECENT ...))
+	// sent by Thunderbird / Outlook / Apple Mail when subscriber omits num_recent.
+	rawConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	rawReader := bufio.NewReader(rawConn)
+	if _, err := rawReader.ReadString('\n'); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = rawConn.Write([]byte("A1 LOGIN alice@example.test secret\r\n"))
+	if line, err := rawReader.ReadString('\n'); err != nil || !strings.HasPrefix(line, "A1 OK") {
+		t.Fatalf("raw LOGIN = (%q, %v)", line, err)
+	}
+	_, _ = rawConn.Write([]byte("A2 STATUS \"INBOX\" (MESSAGES RECENT UIDNEXT UIDVALIDITY UNSEEN DELETED SIZE APPENDLIMIT DELETED-STORAGE)\r\n"))
+	statusLine, err := rawReader.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "RECENT 0") {
+		t.Fatalf("raw STATUS untagged = (%q, %v), want RECENT 0", statusLine, err)
+	}
+	if okLine, err := rawReader.ReadString('\n'); err != nil || !strings.HasPrefix(okLine, "A2 OK") {
+		t.Fatalf("raw STATUS tagged = (%q, %v), want A2 OK", okLine, err)
+	}
+	_, _ = rawConn.Write([]byte("A3 LIST \"\" \"*\" RETURN (STATUS (MESSAGES RECENT UNSEEN))\r\n"))
+	for {
+		line, err := rawReader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("raw LIST RETURN STATUS failed: %v", err)
+		}
+		if strings.HasPrefix(line, "A3 ") {
+			if !strings.HasPrefix(line, "A3 OK") {
+				t.Fatalf("raw LIST RETURN STATUS tagged = %q, want A3 OK", line)
+			}
+			break
+		}
+	}
+	_ = rawConn.Close()
 
 	_ = client.Close()
 	if err := server.Close(); err != nil {

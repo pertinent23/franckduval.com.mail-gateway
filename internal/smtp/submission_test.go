@@ -215,6 +215,19 @@ func TestSMTPSubmissionHandlesEmptyInitialLoginIDNRecipientAndSizeErrors(t *test
 		client:   submissionClient,
 	}
 
+	// RFC 4954 §4: AUTH PLAIN = passes []byte{} and must issue an empty challenge before credentials.
+	plainSASL, err := session.Auth(sasl.Plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainChallenge, plainDone, err := plainSASL.Next([]byte{})
+	if err != nil || plainDone || len(plainChallenge) != 0 {
+		t.Fatalf("AUTH PLAIN empty initial response = (%q, %v, %v), want empty challenge", plainChallenge, plainDone, err)
+	}
+	if _, plainDone, err = plainSASL.Next([]byte("\x00alice@bücher.example\x00secret")); err != nil || !plainDone {
+		t.Fatalf("AUTH PLAIN credentials step = (%v, %v), want success", plainDone, err)
+	}
+
 	// RFC 4954 §4: AUTH LOGIN = passes a non-nil empty []byte{} initial response and must prompt Username:.
 	saslServer, err := session.Auth(sasl.Login)
 	if err != nil {

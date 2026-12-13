@@ -46,7 +46,7 @@ func TestMatchNormalizesEmailDomainCaseInsensitively(t *testing.T) {
 	registry := NewRegistry()
 	if err := registry.Register(&Subscription{
 		ID:      "domain",
-		Pattern: `^[^@]+@example\.com$`,
+		Pattern: `^[a-z]+@example\.com$`,
 	}); err != nil {
 		t.Fatal(err)
 	}

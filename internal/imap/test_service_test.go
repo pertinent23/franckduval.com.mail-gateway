@@ -55,11 +55,17 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 	}
 	switch result := output.(type) {
 	case *statusData:
-		messages := uint32(3)
-		result.NumMessages = &messages
 		if !zeroUIDMeta {
+			messages := uint32(3)
+			result.NumMessages = &messages
 			result.UIDValidity = 12
 		}
+	case *listResponse:
+		result.Mailboxes = []listMailbox{{
+			Name:      "INBOX",
+			Delimiter: "/",
+			Status:    &statusData{},
+		}}
 	case *selectResponse:
 		result.NumMessages = 1
 		if !zeroUIDMeta {

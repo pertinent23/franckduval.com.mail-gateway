@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 	"time"
 
@@ -62,8 +63,16 @@ func (session *Session) Close() error {
 
 // Login authenticates the user through the matching subscription's auth endpoint.
 func (session *Session) Login(username, password string) error {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return imapserver.ErrAuthFailed
+	}
 	subscription, err := session.registry.Match(username)
-	if err != nil || subscription == nil || subscription.AuthURL == "" {
+	if err != nil || subscription == nil {
+		return imapserver.ErrAuthFailed
+	}
+	if subscription.AuthURL == "" {
+		log.Printf("IMAP auth rejected: subscription %q has no auth_url configured", subscription.ID)
 		return imapserver.ErrAuthFailed
 	}
 	if err := session.service.Authenticate(session.ctx, subscription.AuthURL, protocol, username, username, password); err != nil {
@@ -152,7 +161,7 @@ func (session *Session) List(writer *imapserver.ListWriter, reference string, pa
 			Attrs:   mailbox.Attributes,
 			Delim:   delimiter,
 			Mailbox: mailbox.Name,
-			Status:  mailbox.Status.toIMAP(),
+			Status:  mailbox.Status.toIMAP(mailbox.Name),
 		}); err != nil {
 			return err
 		}
@@ -169,15 +178,7 @@ func (session *Session) Status(mailbox string, options *imap.StatusOptions) (*im
 	}, &response); err != nil {
 		return nil, err
 	}
-	result := response.toIMAP()
-	result.Mailbox = mailbox
-	if options != nil && options.UIDNext && result.UIDNext == 0 {
-		result.UIDNext = 1
-	}
-	if options != nil && options.UIDValidity && result.UIDValidity == 0 {
-		result.UIDValidity = 1
-	}
-	return result, nil
+	return response.toIMAP(mailbox), nil
 }
 
 // Append forwards a bounded RFC 5322 message to the selected subscriber mailbox.

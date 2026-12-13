@@ -34,9 +34,11 @@ func (session *SubmissionSession) AuthMechanisms() []string {
 func (session *SubmissionSession) Auth(mechanism string) (sasl.Server, error) {
 	switch strings.ToUpper(mechanism) {
 	case sasl.Plain:
-		return sasl.NewPlainServer(func(authzid, username, password string) error {
-			return session.authenticate(username, password, authzid)
-		}), nil
+		return &plainSASLServer{
+			inner: sasl.NewPlainServer(func(authzid, username, password string) error {
+				return session.authenticate(username, password, authzid)
+			}),
+		}, nil
 	case sasl.Login:
 		return &loginSASLServer{
 			authenticate: func(username, password string) error {
@@ -56,7 +58,15 @@ func (session *SubmissionSession) authenticate(username, password, authzid strin
 		return smtp.ErrAuthFailed
 	}
 	subscription, err := session.registry.Match(username)
-	if err != nil || subscription == nil || subscription.AuthURL == "" || subscription.OutboundURL == "" {
+	if err != nil || subscription == nil {
+		return smtp.ErrAuthFailed
+	}
+	if subscription.AuthURL == "" {
+		log.Printf("SMTP submission auth rejected: subscription %q has no auth_url configured", subscription.ID)
+		return smtp.ErrAuthFailed
+	}
+	if subscription.OutboundURL == "" {
+		log.Printf("SMTP submission auth rejected: subscription %q has no outbound_url configured", subscription.ID)
 		return smtp.ErrAuthFailed
 	}
 	if err := session.client.Authenticate(
