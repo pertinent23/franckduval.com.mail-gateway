@@ -265,3 +265,63 @@ func TestSMTPSubmissionDoesNotAllowAuthWithoutOutboundCallback(t *testing.T) {
 		t.Fatalf("AUTH without outbound_url = (%q, %v, %v), want authentication failure", challenge, done, err)
 	}
 }
+
+// TestSMTPSubmissionHandlesEmptyInitialLoginIDNRecipientAndSizeErrors checks RFC edge cases.
+func TestSMTPSubmissionHandlesEmptyInitialLoginIDNRecipientAndSizeErrors(t *testing.T) {
+	subscription := &registry.Subscription{
+		AuthURL:     "https://subscriber.example.test/auth",
+		OutboundURL: "https://subscriber.example.test/outbound",
+	}
+	submissionClient := &testSubmissionClient{response: backend.DeliveryResponse{Accepted: true}}
+	session := &SubmissionSession{
+		ctx:      context.Background(),
+		cancel:   func() {},
+		registry: testRegistry{subscription: subscription},
+		client:   submissionClient,
+	}
+
+	// RFC 4954 §4: AUTH LOGIN = passes a non-nil empty []byte{} initial response and must prompt Username:.
+	saslServer, err := session.Auth(sasl.Login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge, done, err := saslServer.Next([]byte{})
+	if err != nil || done || string(challenge) != "Username:" {
+		t.Fatalf("AUTH LOGIN empty initial response = (%q, %v, %v), want Username: challenge", challenge, done, err)
+	}
+	challenge, done, err = saslServer.Next([]byte("alice@bücher.example"))
+	if err != nil || done || string(challenge) != "Password:" {
+		t.Fatalf("AUTH LOGIN username step = (%q, %v, %v), want Password: challenge", challenge, done, err)
+	}
+	if _, done, err = saslServer.Next([]byte("secret")); err != nil || !done {
+		t.Fatalf("AUTH LOGIN password step = (%v, %v), want success", done, err)
+	}
+
+	// Punycode MAIL FROM must match a Unicode-authenticated IDN account.
+	if err := session.Mail("ALICE@xn--bcher-kva.example", nil); err != nil {
+		t.Fatalf("Mail() Punycode for Unicode login error = %v, want nil", err)
+	}
+
+	// Empty or malformed RCPT TO must be rejected with 553.
+	var smtpErr *smtp.SMTPError
+	if err := session.Rcpt("", nil); !errors.As(err, &smtpErr) || smtpErr.Code != 553 {
+		t.Fatalf("Rcpt(\"\") error = %v, want SMTP 553", err)
+	}
+	if err := session.Rcpt("bob@example.net", nil); err != nil {
+		t.Fatalf("Rcpt(valid) error = %v", err)
+	}
+
+	// ErrDataTooLarge from go-smtp's wire reader must map to permanent 552, not temporary 451.
+	err = session.Data(errReader{err: smtp.ErrDataTooLarge})
+	if !errors.As(err, &smtpErr) || smtpErr.Code != 552 {
+		t.Fatalf("Data(ErrDataTooLarge) error = %v, want SMTP 552", err)
+	}
+}
+
+type errReader struct {
+	err error
+}
+
+func (reader errReader) Read([]byte) (int, error) {
+	return 0, reader.err
+}

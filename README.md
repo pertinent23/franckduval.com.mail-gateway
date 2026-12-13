@@ -98,7 +98,7 @@ make run
 | `HTTP_API_ADDR` | `:8080` | Plain HTTP API bind address |
 | `SUBSCRIPTION_API_ADDR` | — | Legacy fallback for `HTTP_API_ADDR` |
 | `SMTP_ADDR` | `:25` | SMTP with STARTTLS |
-| `SMTP_SUBMISSION_ADDR` | `:587` | Authenticated SMTP submission with STARTTLS; only enabled with TLS |
+| `SMTP_SUBMISSION_ADDR` | `:587` | Authenticated SMTP submission with STARTTLS; Docker image default: `:2587` |
 | `SMTPS_ADDR` | `:465` | SMTP over implicit TLS |
 | `IMAP_ADDR` | `:143` | IMAP with STARTTLS |
 | `IMAPS_ADDR` | `:993` | IMAP over implicit TLS |
@@ -446,8 +446,9 @@ make build
 Equivalent Go commands are `gofmt -w cmd internal`, `go test -race ./...`,
 `go vet ./...`, and `go build -o bin/mail-gateway ./cmd/mail-gateway`.
 `make tidy` runs `go mod tidy`.
-`make run` uses non-privileged local ports by default (`2525`, `2143`, `2110`,
-and `8080`); set the corresponding environment variables to override them.
+`make run` uses non-privileged local ports by default (`2525`, `2587`, `2465`,
+`2143`, `2993`, `2110`, `2995`, and `8080`); set the corresponding environment
+variables to override them.
 
 ## Docker Compose and Swarm
 

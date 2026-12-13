@@ -22,6 +22,7 @@ ENV TLS_CERT_FILE=/run/secrets/tls.crt \
     SUBSCRIPTIONS_FILE=/var/lib/mail-gateway/subscriptions.json \
     HTTP_API_ADDR=:8080 \
     SMTP_ADDR=:2525 \
+    SMTP_SUBMISSION_ADDR=:2587 \
     SMTPS_ADDR=:2465 \
     IMAP_ADDR=:2143 \
     IMAPS_ADDR=:2993 \
@@ -30,7 +31,7 @@ ENV TLS_CERT_FILE=/run/secrets/tls.crt \
     SMTP_DOMAIN=mail-gateway \
     GIN_MODE=release
 
-EXPOSE 2525 2465 2143 2993 2110 2995 8080
+EXPOSE 2525 2587 2465 2143 2993 2110 2995 8080
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["/usr/local/bin/mail-gateway", "-healthcheck"]
