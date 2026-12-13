@@ -58,9 +58,56 @@ func (handler *handler) register(context *gin.Context) {
 	context.JSON(http.StatusCreated, subscription)
 }
 
+// update replaces the subscription identified by the URL path parameter.
+func (handler *handler) update(context *gin.Context) {
+	id := context.Param("id")
+	if id == "" || strings.Contains(id, "/") {
+		context.JSON(http.StatusBadRequest, gin.H{"error": "subscription ID is required"})
+		return
+	}
+
+	var subscription registry.Subscription
+	if !decodeJSON(context, &subscription, 64<<10, gin.H{"error": "invalid JSON request"}) {
+		return
+	}
+	if subscription.ID != "" && subscription.ID != id {
+		context.JSON(http.StatusBadRequest, gin.H{"error": "subscription ID must match the URL"})
+		return
+	}
+	subscription.ID = id
+	if err := validateSubscriptionURLs(&subscription); err != nil {
+		context.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if !hasSubscription(handler.registry.List(), id) {
+		context.JSON(http.StatusNotFound, gin.H{"error": registry.ErrSubscriptionIDNotFound.Error()})
+		return
+	}
+	if handler.provisioner != nil {
+		domain, err := registry.EmailDomainFromPattern(subscription.Pattern)
+		if err != nil {
+			context.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		if err := handler.provisioner.EnsureCertificate(domain); err != nil {
+			log.Printf("provision TLS certificate for %s: %v", domain, err)
+			context.JSON(http.StatusBadGateway, gin.H{"error": "provision TLS certificate"})
+			return
+		}
+	}
+	if err := handler.registry.Update(&subscription); err != nil {
+		writeRegistryError(context, err)
+		return
+	}
+	handler.retainCertificateDomains()
+	context.JSON(http.StatusOK, subscription)
+}
+
 // writeRegistryError maps subscription validation and persistence errors to HTTP status codes.
 func writeRegistryError(context *gin.Context, err error) {
 	switch {
+	case errors.Is(err, registry.ErrSubscriptionIDNotFound):
+		context.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
 	case errors.Is(err, registry.ErrDuplicateID):
 		context.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 	case strings.Contains(err.Error(), "pattern"), strings.Contains(err.Error(), "required"):
@@ -68,6 +115,15 @@ func writeRegistryError(context *gin.Context, err error) {
 	default:
 		context.JSON(http.StatusInternalServerError, gin.H{"error": "persist subscription"})
 	}
+}
+
+func hasSubscription(subscriptions []registry.Subscription, id string) bool {
+	for _, subscription := range subscriptions {
+		if subscription.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // remove deletes the subscription identified by the URL path parameter.
@@ -85,17 +141,23 @@ func (handler *handler) remove(context *gin.Context) {
 		context.JSON(http.StatusInternalServerError, gin.H{"error": "persist subscription removal"})
 		return
 	}
-	if retainer, ok := handler.provisioner.(tlsDomainRetainer); ok {
-		subscriptions := handler.registry.List()
-		activeDomains := make([]string, 0, len(subscriptions))
-		for _, sub := range subscriptions {
-			if domain, err := registry.EmailDomainFromPattern(sub.Pattern); err == nil {
-				activeDomains = append(activeDomains, domain)
-			}
-		}
-		retainer.RetainDomains(activeDomains)
-	}
+	handler.retainCertificateDomains()
 	context.Status(http.StatusNoContent)
+}
+
+func (handler *handler) retainCertificateDomains() {
+	retainer, ok := handler.provisioner.(tlsDomainRetainer)
+	if !ok {
+		return
+	}
+	subscriptions := handler.registry.List()
+	activeDomains := make([]string, 0, len(subscriptions))
+	for _, subscription := range subscriptions {
+		if domain, err := registry.EmailDomainFromPattern(subscription.Pattern); err == nil {
+			activeDomains = append(activeDomains, domain)
+		}
+	}
+	retainer.RetainDomains(activeDomains)
 }
 
 // send validates and delivers one outgoing email, returning only its success flag.

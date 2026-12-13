@@ -16,7 +16,7 @@ import (
 // ErrUnauthorized means the subscriber explicitly rejected authentication credentials.
 var ErrUnauthorized = errors.New("credentials rejected")
 
-// Client calls subscriber authentication, mailbox, and inbound-delivery APIs.
+// Client calls subscriber authentication, mailbox, and mail-delivery APIs.
 type Client struct {
 	http *http.Client
 }
@@ -115,6 +115,19 @@ func (client *Client) Deliver(ctx context.Context, endpoint string, input Delive
 	}
 	if response.Accepted == nil {
 		return DeliveryResponse{}, errors.New("subscriber delivery response is missing accepted")
+	}
+	return DeliveryResponse{Accepted: *response.Accepted, Message: response.Message}, nil
+}
+
+// Submit sends one authenticated SMTP message to the subscriber's outbound endpoint.
+func (client *Client) Submit(ctx context.Context, endpoint string, input SubmissionRequest) (DeliveryResponse, error) {
+	var response deliveryDecision
+	err := client.post(ctx, endpoint, "SEND", input, &response)
+	if err != nil {
+		return DeliveryResponse{}, err
+	}
+	if response.Accepted == nil {
+		return DeliveryResponse{}, errors.New("subscriber submission response is missing accepted")
 	}
 	return DeliveryResponse{Accepted: *response.Accepted, Message: response.Message}, nil
 }

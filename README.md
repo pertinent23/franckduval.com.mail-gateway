@@ -3,7 +3,7 @@
 Mail Gateway is a Go service that exposes SMTP, IMAP, POP3, and an internal
 HTTP API. It does not store mailboxes or messages: each email address is routed
 to a subscribed service, which owns the mailbox data and implements the
-authentication and mailbox operations.
+authentication, mailbox, and outgoing-mail operations.
 
 The HTTP API also sends outgoing messages through OCI Email Delivery. Each
 outgoing API request contains its own SMTP or OCI HTTP configuration and is
@@ -12,9 +12,11 @@ restricted to one recipient.
 ## Architecture
 
 ```text
-SMTP client ──SMTP/STARTTLS or SMTPS──> Mail Gateway
-                                             │
-                                             └── POST {operation,data} ──> subscriber inbound_url
+Inbound SMTP server ──SMTP/STARTTLS────> Mail Gateway ──DELIVER──> subscriber inbound_url
+
+Mail client ──SMTP submission 587/465──> Mail Gateway
+                                             ├── AUTHENTICATE ───────> subscriber auth_url
+                                             └── SEND ───────────────> subscriber outbound_url
 
 IMAP client ──IMAP/STARTTLS or IMAPS──> Mail Gateway
                                              ├── POST AUTHENTICATE ─────> subscriber auth_url
@@ -56,6 +58,7 @@ export TLS_KEY_FILE="$PWD/certs/server.key"
 export SUBSCRIPTIONS_FILE="$PWD/subscriptions.json"
 export HTTP_API_ADDR=":8080"
 export SMTP_ADDR=":2525"
+export SMTP_SUBMISSION_ADDR=":2587"
 export SMTPS_ADDR=":2465"
 export IMAP_ADDR=":2143"
 export IMAPS_ADDR=":2993"
@@ -95,13 +98,14 @@ make run
 | `HTTP_API_ADDR` | `:8080` | Plain HTTP API bind address |
 | `SUBSCRIPTION_API_ADDR` | — | Legacy fallback for `HTTP_API_ADDR` |
 | `SMTP_ADDR` | `:25` | SMTP with STARTTLS |
+| `SMTP_SUBMISSION_ADDR` | `:587` | Authenticated SMTP submission with STARTTLS; only enabled with TLS |
 | `SMTPS_ADDR` | `:465` | SMTP over implicit TLS |
 | `IMAP_ADDR` | `:143` | IMAP with STARTTLS |
 | `IMAPS_ADDR` | `:993` | IMAP over implicit TLS |
 | `POP3_ADDR` | `:110` | POP3 with STLS |
 | `POP3S_ADDR` | `:995` | POP3 over implicit TLS |
 | `SMTP_DOMAIN` | `mail-gateway` | SMTP server greeting domain (set a public FQDN such as `mail.example.com` in production) |
-| `SMTP_MAX_CONNS` | `128` | Maximum concurrent connections per SMTP/SMTPS listener |
+| `SMTP_MAX_CONNS` | `128` | Maximum concurrent connections per SMTP, submission, and SMTPS listener |
 | `MAIL_MAX_CONNS` | `512` | Maximum concurrent connections per IMAP/IMAPS/POP3/POP3S listener |
 | `GIN_MODE` | `release` | Gin logging mode |
 
@@ -138,6 +142,7 @@ All API routes use plain HTTP and require no bearer token:
 | `GET` | `/healthz` | Liveness check; returns `204` |
 | `GET` | `/v1/subscriptions` | List configured subscriptions |
 | `POST` | `/v1/subscriptions` | Register a subscription |
+| `PUT` | `/v1/subscriptions/{id}` | Replace an existing subscription |
 | `DELETE` | `/v1/subscriptions/{id}` | Remove a subscription |
 | `POST` | `/v1/send` | Send one outgoing email |
 
@@ -146,8 +151,10 @@ exactly one JSON value.
 
 ### Subscription management
 
-Create a subscription with the three callback URLs. With automatic TLS enabled,
-the pattern's fixed email domain is also used to provision the TLS certificate:
+Create a subscription with the callback URLs. `outbound_url` is optional and
+enables authenticated SMTP submission for the subscription when provided. With
+automatic TLS enabled, the pattern's fixed email domain is also used to
+provision the TLS certificate:
 
 ```sh
 curl -X POST http://127.0.0.1:8080/v1/subscriptions \
@@ -156,6 +163,7 @@ curl -X POST http://127.0.0.1:8080/v1/subscriptions \
     "id": "billing",
     "pattern": "^[^@]+@test\\.com$",
     "inbound_url": "http://billing.internal/mail/inbound",
+    "outbound_url": "http://billing.internal/mail/outbound",
     "auth_url": "http://billing.internal/mail/auth",
     "mailbox_url": "http://billing.internal/mailbox"
   }'
@@ -170,8 +178,20 @@ Subscription IDs must be unique. Callback URLs must be absolute HTTP or HTTPS
 URLs. Changes are persisted atomically.
 
 `GET /v1/subscriptions` returns the subscription list as JSON.
+`PUT /v1/subscriptions/billing` replaces the complete `billing` subscription.
+The path ID is authoritative; if the request body includes an `id`, it must
+match. Include all required callback URLs in the replacement. Omitting the
+optional `outbound_url` clears it.
 `DELETE /v1/subscriptions/billing` removes the subscription with ID `billing`.
 The registry chooses the earliest registered matching subscription.
+
+SMTP submission clients use port `587` with STARTTLS or port `465` with
+implicit TLS. Both require SMTP AUTH over TLS and accept PLAIN and LOGIN.
+The authenticated username must match a subscription with `outbound_url`, and
+the envelope sender must match that username. Port `25` remains the inbound
+mail listener and does not advertise SMTP AUTH. The gateway forwards a
+submission to the subscription's `outbound_url`; the subscriber is responsible
+for sending it onward to external recipients.
 
 ### Outbound email
 
@@ -276,7 +296,8 @@ The gateway sends `operation: "AUTHENTICATE"` to `auth_url`:
 }
 ```
 
-`protocol` is `imap` or `pop3`. Return HTTP `200` and
+`protocol` is `imap`, `pop3`, or `smtp`. SMTP submissions use the full email
+address as both `email` and `username`. Return HTTP `200` and
 `{"authenticated": true}` to accept the credentials. Return
 `{"authenticated": false}` or HTTP `401`/`403` to reject them. Other
 non-2xx statuses are treated as backend failures.
@@ -303,13 +324,40 @@ For each recipient, the gateway sends `operation: "DELIVER"` to
 (maximum 25 MiB raw; larger messages are rejected with SMTP `552`).
 Return HTTP `200` with `{"accepted": true}` to accept the message. Reject it
 with `{"accepted": false, "message": "reason"}`. An explicit rejection maps to
-SMTP `550`; temporary backend failures map to SMTP `451`.
+SMTP `550`; permanent HTTP 4xx callback errors map to SMTP `550`; temporary
+backend failures map to SMTP `451`.
 
 One deterministic `message_id` (derived from the envelope sender and raw message
 bytes) is shared across all recipients in the same SMTP transaction and remains
 stable across remote MTA retries of the same message. Subscribers should
 deduplicate by `(message_id, recipient)`: an earlier recipient may already have
 accepted the message when a later recipient fails and the sending client retries.
+
+### SMTP outbound callback
+
+For an authenticated submission, the gateway sends one `SEND` operation to the
+matching subscription's `outbound_url`:
+
+```json
+{
+  "operation": "SEND",
+  "data": {
+    "protocol": "smtp",
+    "email": "alice@example.com",
+    "message_id": "gateway-generated-id",
+    "sender": "alice@example.com",
+    "recipients": ["bob@example.net"],
+    "raw_message": "U3ViamVjdDogSGVsbG8NCg0K..."
+  }
+}
+```
+
+`raw_message` contains the complete RFC 5322 message, base64-encoded by JSON.
+The callback must return HTTP `200` with `{"accepted": true}` after accepting
+the message. A rejection can return `{"accepted": false, "message": "reason"}`;
+permanent HTTP 4xx errors map to SMTP `550`, while temporary callback failures
+receive SMTP `451` so the client can retry.
+Subscribers should deduplicate retries by `message_id`.
 
 ### IMAP and POP3 mailbox callbacks
 
@@ -419,17 +467,17 @@ docker stack deploy -c compose.yaml mail-gateway
 Swarm mode is initialized with `docker swarm init` so the attachable `overlay`
 network can be created.)
 
-The base Compose file publishes SMTP, IMAP, and POP3, but does not publish the
-HTTP API. The API is available to services attached to the `mail-gateway-private`
+The base Compose file publishes SMTP on ports 25 and 587, IMAP, and POP3, but
+does not publish the HTTP API. The API is available to services attached to the `mail-gateway-private`
 overlay network at `http://mail-gateway:8080`. Attach subscriber services to
 that network; do not publish the API to the Internet. In Swarm, the named
 subscription volume is local to the node running the task. Use a shared volume
 driver or constrain the service to a node with persistent storage if it must
 survive rescheduling to another node.
 
-Without certificate files or `DNS_API_FILE`, the secure listeners and TLS
-upgrades are disabled; protocol credentials are then unencrypted, so only use
-those listeners on a trusted network.
+Without certificate files or `DNS_API_FILE`, the secure listeners, authenticated
+SMTP submission, and TLS upgrades are disabled; IMAP/POP3 credentials are then
+unencrypted, so only use those listeners on a trusted network.
 To provide TLS in Swarm, place the certificate and key at
 `certs/server.crt` and `certs/server.key`, then deploy with the optional
 overlay:
@@ -439,7 +487,8 @@ docker stack deploy -c compose.yaml -c compose.tls.yaml mail-gateway
 ```
 
 The overlay provisions the files as Swarm secrets and publishes SMTPS, IMAPS,
-and POP3S. Do not publish port `8080`; the container runs as UID/GID `10001`.
+and POP3S. Port `587` is published by the base Compose file and uses STARTTLS.
+Do not publish port `8080`; the container runs as UID/GID `10001`.
 For a multi-node Swarm, build and push the image to a registry, then set
 `MAIL_GATEWAY_IMAGE` to that registry image before deploying.
 

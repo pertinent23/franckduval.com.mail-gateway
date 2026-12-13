@@ -104,7 +104,7 @@ func run() error {
 		}
 	}
 	if tlsConfig == nil {
-		log.Print("TLS certificate and key are unavailable; SMTPS, IMAPS, POP3S, STARTTLS, and STLS are disabled")
+		log.Print("TLS certificate and key are unavailable; SMTP submission, SMTPS, IMAPS, POP3S, STARTTLS, and STLS are disabled")
 	}
 
 	httpTimeout := 30 * time.Second
@@ -112,6 +112,9 @@ func run() error {
 	smtpService := smtpserver.NewServer(subscriptions, client)
 	smtpService.Domain = env("SMTP_DOMAIN", "mail-gateway")
 	smtpService.TLSConfig = tlsConfig
+	smtpSubmissionService := smtpserver.NewSubmissionServer(subscriptions, client)
+	smtpSubmissionService.Domain = env("SMTP_DOMAIN", "mail-gateway")
+	smtpSubmissionService.TLSConfig = tlsConfig
 	imapService := imapgateway.NewServer(subscriptions, client, tlsConfig)
 	pop3Service := pop3.NewServer(subscriptions, client, pop3.Config{TLSConfig: tlsConfig})
 
@@ -137,7 +140,7 @@ func run() error {
 	smtpMaxConns := envPositiveInt("SMTP_MAX_CONNS", defaultSMTPMaxConns)
 	mailMaxConns := envPositiveInt("MAIL_MAX_CONNS", defaultMailMaxConns)
 
-	listeners := make([]listener, 0, 7)
+	listeners := make([]listener, 0, 8)
 	addTCP := func(name, address string, maxConns int, serve func(net.Listener) error) error {
 		ln, err := net.Listen("tcp", address)
 		if err != nil {
@@ -175,6 +178,12 @@ func run() error {
 		closeListeners(listeners)
 		return err
 	}
+	if tlsConfig != nil {
+		if err := addTCP("SMTP Submission/STARTTLS", env("SMTP_SUBMISSION_ADDR", ":587"), smtpMaxConns, smtpSubmissionService.Serve); err != nil {
+			closeListeners(listeners)
+			return err
+		}
+	}
 	if err := addTCP(imapListenerName, env("IMAP_ADDR", ":143"), mailMaxConns, imapService.Serve); err != nil {
 		closeListeners(listeners)
 		return err
@@ -184,7 +193,7 @@ func run() error {
 		return err
 	}
 	if tlsConfig != nil {
-		if err := addTLS("SMTPS", env("SMTPS_ADDR", ":465"), smtpMaxConns, smtpService.Serve); err != nil {
+		if err := addTLS("SMTPS", env("SMTPS_ADDR", ":465"), smtpMaxConns, smtpSubmissionService.Serve); err != nil {
 			closeListeners(listeners)
 			return err
 		}
@@ -234,11 +243,17 @@ func run() error {
 	defer cancel()
 
 	var shutdownGroup sync.WaitGroup
-	shutdownGroup.Add(4)
+	shutdownGroup.Add(5)
 	go func() {
 		defer shutdownGroup.Done()
 		if err := smtpService.Shutdown(shutdownContext); err != nil && !isExpectedShutdownError(err) {
 			log.Printf("SMTP shutdown: %v", err)
+		}
+	}()
+	go func() {
+		defer shutdownGroup.Done()
+		if err := smtpSubmissionService.Shutdown(shutdownContext); err != nil && !isExpectedShutdownError(err) {
+			log.Printf("SMTP submission shutdown: %v", err)
 		}
 	}()
 	go func() {

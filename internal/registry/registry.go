@@ -115,6 +115,39 @@ func (registry *Registry) Register(subscription *Subscription) error {
 	return nil
 }
 
+// Update replaces a subscription in place and persists it atomically.
+func (registry *Registry) Update(subscription *Subscription) error {
+	if subscription == nil {
+		return errors.New("subscription is required")
+	}
+	updatedSubscription := *subscription
+	if err := compile(&updatedSubscription); err != nil {
+		return err
+	}
+
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+
+	index := -1
+	for currentIndex, existing := range registry.subscriptions {
+		if existing.ID == updatedSubscription.ID {
+			index = currentIndex
+			break
+		}
+	}
+	if index < 0 {
+		return ErrSubscriptionIDNotFound
+	}
+
+	updated := append([]*Subscription(nil), registry.subscriptions...)
+	updated[index] = &updatedSubscription
+	if err := registry.save(updated); err != nil {
+		return err
+	}
+	registry.subscriptions = updated
+	return nil
+}
+
 // Match returns the first registered subscription whose pattern matches email.
 // Email domains are normalized case-insensitively across ASCII/IDNA and Unicode forms.
 func (registry *Registry) Match(email string) (*Subscription, error) {

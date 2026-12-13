@@ -30,6 +30,7 @@ func TestSubscriptionAPIIsUnauthenticatedAndPersists(t *testing.T) {
 		"id":"billing",
 		"pattern":"^billing@example\\.test$",
 		"inbound_url":"https://billing.test/inbound",
+		"outbound_url":"https://billing.test/outbound",
 		"auth_url":"https://billing.test/auth",
 		"mailbox_url":"https://billing.test/mailbox"
 	}`)
@@ -44,7 +45,7 @@ func TestSubscriptionAPIIsUnauthenticatedAndPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	match, err := loaded.Match("billing@example.test")
-	if err != nil || match.ID != "billing" {
+	if err != nil || match.ID != "billing" || match.OutboundURL != "https://billing.test/outbound" {
 		t.Fatalf("persisted subscription match = %#v, error = %v", match, err)
 	}
 
@@ -56,6 +57,92 @@ func TestSubscriptionAPIIsUnauthenticatedAndPersists(t *testing.T) {
 	}
 	if listed.Code != http.StatusOK || len(values) != 1 || values[0].ID != "billing" {
 		t.Fatalf("list response status=%d subscriptions=%#v", listed.Code, values)
+	}
+}
+
+// TestUpdateSubscriptionAddsOutboundURL verifies PUT replaces an existing subscription.
+func TestUpdateSubscriptionAddsOutboundURL(t *testing.T) {
+	subscriptions := registry.NewRegistry()
+	handler, err := NewRouter(subscriptions, &testSender{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	created := httptest.NewRecorder()
+	handler.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/v1/subscriptions", bytes.NewBufferString(`{
+		"id":"billing",
+		"pattern":"^billing@example\\.test$",
+		"inbound_url":"https://billing.test/inbound",
+		"auth_url":"https://billing.test/auth",
+		"mailbox_url":"https://billing.test/mailbox"
+	}`)))
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create status = %d, body = %s", created.Code, created.Body.String())
+	}
+
+	updated := httptest.NewRecorder()
+	handler.ServeHTTP(updated, httptest.NewRequest(http.MethodPut, "/v1/subscriptions/billing", bytes.NewBufferString(`{
+		"pattern":"^billing@example\\.test$",
+		"inbound_url":"https://billing.test/inbound",
+		"outbound_url":"https://billing.test/outbound",
+		"auth_url":"https://billing.test/auth",
+		"mailbox_url":"https://billing.test/mailbox"
+	}`)))
+	if updated.Code != http.StatusOK {
+		t.Fatalf("update status = %d, body = %s", updated.Code, updated.Body.String())
+	}
+
+	match, err := subscriptions.Match("billing@example.test")
+	if err != nil || match.OutboundURL != "https://billing.test/outbound" {
+		t.Fatalf("updated subscription = (%#v, %v)", match, err)
+	}
+}
+
+// TestUpdateSubscriptionValidatesIDAndExistence checks path identity and missing resources.
+func TestUpdateSubscriptionValidatesIDAndExistence(t *testing.T) {
+	handler, err := NewRouter(registry.NewRegistry(), &testSender{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{
+		"id":"billing",
+		"pattern":"^billing@example\\.test$",
+		"inbound_url":"https://billing.test/inbound",
+		"auth_url":"https://billing.test/auth",
+		"mailbox_url":"https://billing.test/mailbox"
+	}`
+
+	notFound := httptest.NewRecorder()
+	handler.ServeHTTP(notFound, httptest.NewRequest(http.MethodPut, "/v1/subscriptions/billing", bytes.NewBufferString(body)))
+	if notFound.Code != http.StatusNotFound {
+		t.Fatalf("missing subscription status = %d, want %d", notFound.Code, http.StatusNotFound)
+	}
+
+	mismatch := httptest.NewRecorder()
+	handler.ServeHTTP(mismatch, httptest.NewRequest(http.MethodPut, "/v1/subscriptions/other", bytes.NewBufferString(body)))
+	if mismatch.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched subscription status = %d, want %d", mismatch.Code, http.StatusBadRequest)
+	}
+}
+
+// TestSubscriptionAPIRejectsNonHTTPOutboundURL validates the optional send callback.
+func TestSubscriptionAPIRejectsNonHTTPOutboundURL(t *testing.T) {
+	handler, err := NewRouter(registry.NewRegistry(), &testSender{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/subscriptions", bytes.NewBufferString(`{
+		"id":"bad",
+		"pattern":".*",
+		"inbound_url":"https://service.test/inbound",
+		"outbound_url":"file:///tmp/message",
+		"auth_url":"https://service.test/auth",
+		"mailbox_url":"https://service.test/mailbox"
+	}`))
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusBadRequest, response.Body.String())
 	}
 }
 
@@ -189,6 +276,22 @@ func TestSubscriptionProvisionsCertificateAndPrunesOnRemoval(t *testing.T) {
 	handler.ServeHTTP(duplicate, httptest.NewRequest(http.MethodPost, "/v1/subscriptions", bytes.NewBufferString(body)))
 	if duplicate.Code != http.StatusConflict || provisioner.calls != 1 {
 		t.Fatalf("duplicate status = %d calls = %d, want 409 without extra TLS provisioning", duplicate.Code, provisioner.calls)
+	}
+
+	updated := httptest.NewRecorder()
+	handler.ServeHTTP(updated, httptest.NewRequest(http.MethodPut, "/v1/subscriptions/billing", bytes.NewBufferString(`{
+		"id":"billing",
+		"pattern":"^[^@]+@new-example\\.com$",
+		"inbound_url":"https://billing.test/inbound",
+		"outbound_url":"https://billing.test/outbound",
+		"auth_url":"https://billing.test/auth",
+		"mailbox_url":"https://billing.test/mailbox"
+	}`)))
+	if updated.Code != http.StatusOK || provisioner.domain != "new-example.com" || provisioner.calls != 2 {
+		t.Fatalf("update status = %d domain = %q calls = %d", updated.Code, provisioner.domain, provisioner.calls)
+	}
+	if !reflect.DeepEqual(provisioner.retained, []string{"new-example.com"}) {
+		t.Fatalf("retained domains after update = %#v", provisioner.retained)
 	}
 
 	removed := httptest.NewRecorder()

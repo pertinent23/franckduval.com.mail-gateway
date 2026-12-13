@@ -26,12 +26,30 @@ type DeliveryClient interface {
 	Deliver(ctx context.Context, endpoint string, input backend.DeliveryRequest) (backend.DeliveryResponse, error)
 }
 
+// SubmissionClient authenticates SMTP users and sends their submitted messages.
+type SubmissionClient interface {
+	Authenticate(ctx context.Context, endpoint, protocol, email, username, password string) error
+	Submit(ctx context.Context, endpoint string, input backend.SubmissionRequest) (backend.DeliveryResponse, error)
+}
+
 // NewServer constructs the SMTP protocol server with message and connection limits.
 func NewServer(subscriptions SubscriptionLookup, client DeliveryClient) *smtp.Server {
-	server := smtp.NewServer(&Backend{
+	return newServer(&Backend{
 		Registry: subscriptions,
 		Client:   client,
 	})
+}
+
+// NewSubmissionServer constructs an authenticated SMTP submission server.
+func NewSubmissionServer(subscriptions SubscriptionLookup, client SubmissionClient) *smtp.Server {
+	return newServer(&SubmissionBackend{
+		Registry: subscriptions,
+		Client:   client,
+	})
+}
+
+func newServer(backend smtp.Backend) *smtp.Server {
+	server := smtp.NewServer(backend)
 	server.Domain = "mail-gateway"
 	server.MaxRecipients = 100
 	// Allow a small margin above maxMessageSize in go-smtp's wire reader so exact-limit

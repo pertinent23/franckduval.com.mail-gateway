@@ -19,6 +19,9 @@ func validateSubscriptionURLs(subscription *registry.Subscription) error {
 		{name: "auth_url", value: subscription.AuthURL},
 		{name: "mailbox_url", value: subscription.MailboxURL},
 	}
+	if subscription.OutboundURL != "" {
+		urls = append(urls, callbackEndpoint{name: "outbound_url", value: subscription.OutboundURL})
+	}
 	for _, endpoint := range urls {
 		if endpoint.value == "" {
 			return fmt.Errorf("%s is required", endpoint.name)

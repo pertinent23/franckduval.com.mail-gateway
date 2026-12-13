@@ -10,14 +10,15 @@ import (
 	"golang.org/x/net/idna"
 )
 
-// Subscription routes matching email addresses to the three subscriber APIs.
+// Subscription routes matching email addresses to subscriber APIs.
 type Subscription struct {
-	ID         string `json:"id"`
-	Pattern    string `json:"pattern"`
-	InboundURL string `json:"inbound_url"`
-	AuthURL    string `json:"auth_url"`
-	MailboxURL string `json:"mailbox_url"`
-	regex      *regexp.Regexp
+	ID          string `json:"id"`
+	Pattern     string `json:"pattern"`
+	InboundURL  string `json:"inbound_url"`
+	OutboundURL string `json:"outbound_url,omitempty"`
+	AuthURL     string `json:"auth_url"`
+	MailboxURL  string `json:"mailbox_url"`
+	regex       *regexp.Regexp
 }
 
 // compile validates the subscription fields and caches its compiled pattern.

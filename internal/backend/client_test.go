@@ -43,6 +43,39 @@ func TestAuthenticatePostsCredentialsAndRejectsBadCredentials(t *testing.T) {
 	}
 }
 
+// TestAuthenticateSupportsSMTPProtocol verifies SMTP uses the shared auth callback contract.
+func TestAuthenticateSupportsSMTPProtocol(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Operation string            `json:"operation"`
+			Data      map[string]string `json:"data"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Operation != "AUTHENTICATE" ||
+			payload.Data["protocol"] != "smtp" ||
+			payload.Data["email"] != "alice@example.test" ||
+			payload.Data["username"] != "alice@example.test" ||
+			payload.Data["password"] != "secret" {
+			t.Errorf("unexpected SMTP authentication callback: %#v", payload)
+		}
+		_, _ = writer.Write([]byte(`{"authenticated":true}`))
+	}))
+	defer server.Close()
+
+	if err := NewClient(0).Authenticate(
+		context.Background(),
+		server.URL,
+		"smtp",
+		"alice@example.test",
+		"alice@example.test",
+		"secret",
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestClientDoesNotFollowRedirects prevents leaking callbacks or credentials across HTTP redirects.
 func TestClientDoesNotFollowRedirects(t *testing.T) {
 	redirected := false
@@ -194,5 +227,51 @@ func TestDeliverUsesOperationDataEnvelope(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestSubmitUsesSendEnvelope verifies outbound SMTP submissions use the selected callback.
+func TestSubmitUsesSendEnvelope(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Operation string            `json:"operation"`
+			Data      SubmissionRequest `json:"data"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Operation != "SEND" || payload.Data.Protocol != "smtp" ||
+			payload.Data.Email != "alice@example.test" ||
+			payload.Data.Sender != "alice@example.test" ||
+			len(payload.Data.Recipients) != 1 || payload.Data.Recipients[0] != "bob@example.net" ||
+			string(payload.Data.Raw) != "Subject: test\r\n\r\nbody\r\n" {
+			t.Errorf("unexpected submission callback: %#v", payload)
+		}
+		_, _ = writer.Write([]byte(`{"accepted":true}`))
+	}))
+	defer server.Close()
+
+	_, err := NewClient(0).Submit(context.Background(), server.URL, SubmissionRequest{
+		Protocol:   "smtp",
+		Email:      "alice@example.test",
+		Sender:     "alice@example.test",
+		Recipients: []string{"bob@example.net"},
+		Raw:        []byte("Subject: test\r\n\r\nbody\r\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestSubmitRequiresExplicitDecision rejects ambiguous outbound callback responses.
+func TestSubmitRequiresExplicitDecision(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	_, err := NewClient(0).Submit(context.Background(), server.URL, SubmissionRequest{})
+	if err == nil {
+		t.Fatal("Submit() accepted a response missing the accepted field")
 	}
 }

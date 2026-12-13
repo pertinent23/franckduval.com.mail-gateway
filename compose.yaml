@@ -7,6 +7,7 @@ services:
       HTTP_API_ADDR: ":8080"
       SUBSCRIPTIONS_FILE: /var/lib/mail-gateway/subscriptions.json
       SMTP_ADDR: ":2525"
+      SMTP_SUBMISSION_ADDR: ":2587"
       IMAP_ADDR: ":2143"
       POP3_ADDR: ":2110"
       SMTPS_ADDR: ":2465"
@@ -17,6 +18,10 @@ services:
     ports:
       - target: 2525
         published: 25
+        protocol: tcp
+        mode: ingress
+      - target: 2587
+        published: 587
         protocol: tcp
         mode: ingress
       - target: 2143

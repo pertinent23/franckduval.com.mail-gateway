@@ -100,6 +100,7 @@ func TestSMTPServerAcceptsProtocolTransactionAndRejectsOversizedWith552(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	defer listener.Close()
 
 	client := &testDeliveryClient{response: backend.DeliveryResponse{Accepted: true}}
@@ -168,5 +169,37 @@ func TestSMTPServerAcceptsProtocolTransactionAndRejectsOversizedWith552(t *testi
 	}
 	if err := <-serveDone; err != nil && !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("Serve() error after listener close = %v", err)
+	}
+}
+
+// TestInboundSMTPDoesNotAdvertiseAuthentication keeps SMTP AUTH limited to submission listeners.
+func TestInboundSMTPDoesNotAdvertiseAuthentication(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	server := NewServer(testRegistry{}, &testDeliveryClient{})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(listener)
+	}()
+
+	connection, err := smtp.Dial(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+
+	if connection.SupportsAuth("PLAIN") {
+		t.Fatal("inbound SMTP listener advertised AUTH PLAIN")
+	}
+	_ = connection.Quit()
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveDone; err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve() error after close = %v", err)
 	}
 }

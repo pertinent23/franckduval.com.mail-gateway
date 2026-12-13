@@ -128,6 +128,76 @@ func TestRegisterDoesNotUpdateMemoryWhenPersistenceFails(t *testing.T) {
 	}
 }
 
+// TestUpdateReplacesSubscriptionInPlaceAndPersists checks replacement and matching order.
+func TestUpdateReplacesSubscriptionInPlaceAndPersists(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "subscriptions.json")
+	registry, err := Load(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(&Subscription{
+		ID:      "billing",
+		Pattern: `^billing@example\.test$`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(&Subscription{
+		ID:      "support",
+		Pattern: `^support@example\.test$`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := registry.Update(&Subscription{
+		ID:          "billing",
+		Pattern:     `^new-billing@example\.test$`,
+		OutboundURL: "https://billing.example.test/outbound",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	match, err := registry.Match("new-billing@example.test")
+	if err != nil || match.ID != "billing" || match.OutboundURL == "" {
+		t.Fatalf("updated Match() = (%#v, %v)", match, err)
+	}
+	if _, err := registry.Match("billing@example.test"); !errors.Is(err, ErrSubscriptionNotFound) {
+		t.Fatalf("old pattern Match() error = %v, want %v", err, ErrSubscriptionNotFound)
+	}
+	if list := registry.List(); len(list) != 2 || list[0].ID != "billing" || list[1].ID != "support" {
+		t.Fatalf("Update() changed subscription order: %#v", list)
+	}
+
+	loaded, err := Load(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := loaded.Match("new-billing@example.test")
+	if err != nil || persisted.OutboundURL != "https://billing.example.test/outbound" {
+		t.Fatalf("persisted updated subscription = (%#v, %v)", persisted, err)
+	}
+}
+
+// TestUpdateLeavesRegistryUnchangedOnFailure checks missing IDs and persistence errors.
+func TestUpdateLeavesRegistryUnchangedOnFailure(t *testing.T) {
+	registry := NewRegistry()
+	original := &Subscription{ID: "billing", Pattern: `^billing@example\.test$`}
+	if err := registry.Register(original); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Update(&Subscription{ID: "missing", Pattern: ".*"}); !errors.Is(err, ErrSubscriptionIDNotFound) {
+		t.Fatalf("Update(missing) error = %v, want %v", err, ErrSubscriptionIDNotFound)
+	}
+
+	registry.filePath = filepath.Join(t.TempDir(), "missing", "subscriptions.json")
+	err := registry.Update(&Subscription{ID: "billing", Pattern: `^new@example\.test$`})
+	if err == nil {
+		t.Fatal("Update() succeeded without a writable parent directory")
+	}
+	match, matchErr := registry.Match("billing@example.test")
+	if matchErr != nil || match.ID != "billing" {
+		t.Fatalf("registry changed after failed persistence: (%#v, %v)", match, matchErr)
+	}
+}
+
 // TestRegisterRejectsInvalidPattern verifies invalid expressions are not registered.
 func TestRegisterRejectsInvalidPattern(t *testing.T) {
 	registry := NewRegistry()

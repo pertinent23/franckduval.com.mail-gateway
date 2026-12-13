@@ -24,7 +24,7 @@ func NewRouter(subscriptions subscriptionRegistry, sender delivery.Sender) (*gin
 }
 
 // NewRouterWithTLSProvisioner creates the API and provisions a domain certificate
-// before persisting each new subscription.
+// before persisting a subscription create or update.
 func NewRouterWithTLSProvisioner(
 	subscriptions subscriptionRegistry,
 	sender delivery.Sender,
@@ -46,6 +46,7 @@ func NewRouterWithTLSProvisioner(
 	})
 	router.GET("/v1/subscriptions", apiHandler.list)
 	router.POST("/v1/subscriptions", apiHandler.register)
+	router.PUT("/v1/subscriptions/:id", apiHandler.update)
 	router.DELETE("/v1/subscriptions/:id", apiHandler.remove)
 	router.POST("/v1/send", apiHandler.send)
 	return router, nil

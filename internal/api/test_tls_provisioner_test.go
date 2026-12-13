@@ -15,7 +15,7 @@ func (provisioner *testTLSProvisioner) EnsureCertificate(domain string) error {
 	return provisioner.err
 }
 
-// RetainDomains records the remaining active domains after a subscription removal.
+// RetainDomains records the active domains after a subscription removal or update.
 func (provisioner *testTLSProvisioner) RetainDomains(activeDomains []string) {
 	provisioner.retained = make([]string, len(activeDomains))
 	copy(provisioner.retained, activeDomains)
