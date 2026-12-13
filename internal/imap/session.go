@@ -16,4 +16,5 @@ type Session struct {
 	email        string
 	subscription *registry.Subscription
 	mailbox      string
+	readOnly     bool
 }

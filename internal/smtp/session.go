@@ -2,11 +2,11 @@ package smtpserver
 
 import (
 	"context"
-	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
+	"strings"
 
 	"github.com/emersion/go-smtp"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/backend"
@@ -18,29 +18,37 @@ type Session struct {
 	client     DeliveryClient
 	sender     string
 	recipients []recipient
-	messageID  string
 }
 
-// Mail starts a new transaction and assigns its stable delivery identifier.
+// Mail starts a new SMTP envelope transaction.
 func (session *Session) Mail(from string, _ *smtp.MailOptions) error {
-	session.sender = from
+	session.sender = strings.TrimSpace(from)
 	session.recipients = nil
-	messageID, err := newMessageID()
-	if err != nil {
-		return fmt.Errorf("create delivery ID: %w", err)
-	}
-	session.messageID = messageID
 	return nil
 }
 
 // Rcpt accepts a recipient only when a configured subscription matches it.
 func (session *Session) Rcpt(to string, _ *smtp.RcptOptions) error {
+	to = strings.TrimSpace(to)
 	subscription, err := session.registry.Match(to)
-	if err != nil {
-		return &smtp.SMTPError{Code: 550, Message: "recipient not handled by this server"}
+	if err != nil || subscription == nil {
+		return &smtp.SMTPError{
+			Code:         550,
+			EnhancedCode: smtp.EnhancedCode{5, 1, 1},
+			Message:      "recipient not handled by this server",
+		}
 	}
 	if subscription.InboundURL == "" {
-		return &smtp.SMTPError{Code: 451, Message: "recipient service is not configured"}
+		return &smtp.SMTPError{
+			Code:         451,
+			EnhancedCode: smtp.EnhancedCode{4, 3, 5},
+			Message:      "recipient service is not configured",
+		}
+	}
+	for _, existing := range session.recipients {
+		if existing.address == to {
+			return nil
+		}
 	}
 	session.recipients = append(session.recipients, recipient{
 		address:      to,
@@ -52,40 +60,71 @@ func (session *Session) Rcpt(to string, _ *smtp.RcptOptions) error {
 // Data reads one bounded message and returns the subscriber's SMTP accept/reject decision.
 func (session *Session) Data(reader io.Reader) error {
 	if len(session.recipients) == 0 {
-		return &smtp.SMTPError{Code: 554, Message: "no valid recipients"}
+		return &smtp.SMTPError{
+			Code:         554,
+			EnhancedCode: smtp.EnhancedCode{5, 5, 1},
+			Message:      "no valid recipients",
+		}
 	}
 
-	const maxMessageSize = 25 << 20
 	message, err := io.ReadAll(io.LimitReader(reader, maxMessageSize+1))
 	if err != nil {
-		return &smtp.SMTPError{Code: 451, Message: "failed to read message"}
+		var smtpErr *smtp.SMTPError
+		if errors.Is(err, smtp.ErrDataTooLarge) || (errors.As(err, &smtpErr) && smtpErr.Code == 552) {
+			return &smtp.SMTPError{
+				Code:         552,
+				EnhancedCode: smtp.EnhancedCode{5, 3, 4},
+				Message:      "message exceeds size limit",
+			}
+		}
+		return &smtp.SMTPError{
+			Code:         451,
+			EnhancedCode: smtp.EnhancedCode{4, 3, 0},
+			Message:      "failed to read message",
+		}
 	}
 	if len(message) > maxMessageSize {
-		return &smtp.SMTPError{Code: 552, Message: "message exceeds size limit"}
+		return &smtp.SMTPError{
+			Code:         552,
+			EnhancedCode: smtp.EnhancedCode{5, 3, 4},
+			Message:      "message exceeds size limit",
+		}
 	}
 
-	for _, recipient := range session.recipients {
-		response, err := session.client.Deliver(context.Background(), recipient.subscription.InboundURL, backend.DeliveryRequest{
+	messageID := computeDeliveryID(session.sender, message)
+	ctx, cancel := context.WithTimeout(context.Background(), deliveryTimeout)
+	defer cancel()
+
+	for _, currentRecipient := range session.recipients {
+		response, err := session.client.Deliver(ctx, currentRecipient.subscription.InboundURL, backend.DeliveryRequest{
 			Protocol:  "smtp",
-			MessageID: session.messageID,
+			MessageID: messageID,
 			Sender:    session.sender,
-			Recipient: recipient.address,
+			Recipient: currentRecipient.address,
 			Raw:       message,
 		})
 		if err != nil {
 			var serviceError *backend.ServiceError
 			if errors.As(err, &serviceError) && serviceError.StatusCode >= 400 && serviceError.StatusCode < 500 &&
 				serviceError.StatusCode != 408 && serviceError.StatusCode != 429 {
-				return &smtp.SMTPError{Code: 550, Message: "recipient service rejected the message"}
+				return &smtp.SMTPError{
+					Code:         550,
+					EnhancedCode: smtp.EnhancedCode{5, 7, 1},
+					Message:      "recipient service rejected the message",
+				}
 			}
-			return &smtp.SMTPError{Code: 451, Message: "recipient service is temporarily unavailable"}
+			return &smtp.SMTPError{
+				Code:         451,
+				EnhancedCode: smtp.EnhancedCode{4, 4, 2},
+				Message:      "recipient service is temporarily unavailable",
+			}
 		}
 		if !response.Accepted {
-			message := response.Message
-			if message == "" {
-				message = "recipient service rejected the message"
+			return &smtp.SMTPError{
+				Code:         550,
+				EnhancedCode: smtp.EnhancedCode{5, 7, 1},
+				Message:      sanitizeSMTPMessage(response.Message, "recipient service rejected the message"),
 			}
-			return &smtp.SMTPError{Code: 550, Message: message}
 		}
 	}
 	return nil
@@ -95,7 +134,6 @@ func (session *Session) Data(reader io.Reader) error {
 func (session *Session) Reset() {
 	session.sender = ""
 	session.recipients = nil
-	session.messageID = ""
 }
 
 // Logout releases the current transaction state when the SMTP connection ends.
@@ -104,11 +142,34 @@ func (session *Session) Logout() error {
 	return nil
 }
 
-// newMessageID returns a random identifier shared by all recipients of a transaction.
-func newMessageID() (string, error) {
-	var value [16]byte
-	if _, err := rand.Read(value[:]); err != nil {
-		return "", err
+// computeDeliveryID derives a deterministic 128-bit hex identifier from the envelope
+// sender and RFC 5322 message bytes so all recipients in the same transaction and
+// subsequent MTA retries of the same message share one stable message_id.
+func computeDeliveryID(sender string, rawMessage []byte) string {
+	digest := sha256.New()
+	digest.Write([]byte(strings.ToLower(sender)))
+	digest.Write([]byte{0})
+	digest.Write(rawMessage)
+	sum := digest.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+// sanitizeSMTPMessage removes control characters and bounds subscriber text for safe SMTP replies.
+func sanitizeSMTPMessage(message, fallback string) string {
+	var cleaned strings.Builder
+	for _, r := range strings.TrimSpace(message) {
+		if r == '\r' || r == '\n' || r < 32 || r == 127 {
+			cleaned.WriteByte(' ')
+			continue
+		}
+		cleaned.WriteRune(r)
+		if cleaned.Len() >= 240 {
+			break
+		}
 	}
-	return hex.EncodeToString(value[:]), nil
+	result := strings.Join(strings.Fields(cleaned.String()), " ")
+	if result == "" {
+		return fallback
+	}
+	return result
 }

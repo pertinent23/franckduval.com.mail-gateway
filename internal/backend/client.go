@@ -13,6 +13,7 @@ import (
 	"time"
 )
 
+// ErrUnauthorized means the subscriber explicitly rejected authentication credentials.
 var ErrUnauthorized = errors.New("credentials rejected")
 
 // Client calls subscriber authentication, mailbox, and inbound-delivery APIs.
@@ -20,13 +21,31 @@ type Client struct {
 	http *http.Client
 }
 
-// NewClient creates a subscriber client with a timeout, defaulting to 15 seconds.
+// NewClient creates a subscriber client with a pooled transport, redirect blocking,
+// and a request timeout defaulting to 15 seconds.
 func NewClient(timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	var transport *http.Transport
+	if baseTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = baseTransport.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = 256
+	transport.MaxIdleConnsPerHost = 64
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.TLSHandshakeTimeout = 10 * time.Second
+
 	return &Client{
-		http: &http.Client{Timeout: timeout},
+		http: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -69,10 +88,11 @@ func (client *Client) Execute(ctx context.Context, endpoint, protocol, email, op
 		return errors.New("subscriber response is missing the ok field")
 	}
 	if !*response.OK {
-		if response.Error == "" {
-			response.Error = "subscriber service rejected the operation"
+		message := strings.TrimSpace(response.Error)
+		if message == "" {
+			message = "subscriber service rejected the operation"
 		}
-		return errors.New(response.Error)
+		return &OperationError{Message: message}
 	}
 	if output == nil {
 		return nil
@@ -124,13 +144,13 @@ func (client *Client) post(ctx context.Context, endpoint, operation string, data
 	}
 	defer response.Body.Close()
 
-	const maxResponseBytes = 40 << 20
+	const maxResponseBytes = 64 << 20
 	responseBody, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("read subscriber response: %w", err)
 	}
 	if len(responseBody) > maxResponseBytes {
-		return errors.New("subscriber response exceeds 40 MiB")
+		return errors.New("subscriber response exceeds 64 MiB")
 	}
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
 		return ErrUnauthorized

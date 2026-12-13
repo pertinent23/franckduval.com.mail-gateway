@@ -3,6 +3,7 @@ package registry
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -37,6 +38,52 @@ func TestRegisterPersistsAndLoadsSubscription(t *testing.T) {
 	}
 	if _, err := loaded.Match("other@example.com"); !errors.Is(err, ErrSubscriptionNotFound) {
 		t.Fatalf("Match() error = %v, want %v", err, ErrSubscriptionNotFound)
+	}
+}
+
+// TestMatchNormalizesEmailDomainCaseInsensitively checks RFC 5321 domain case-insensitivity.
+func TestMatchNormalizesEmailDomainCaseInsensitively(t *testing.T) {
+	registry := NewRegistry()
+	if err := registry.Register(&Subscription{
+		ID:      "domain",
+		Pattern: `^[^@]+@example\.com$`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := registry.Register(&Subscription{
+		ID:      "idn",
+		Pattern: `^[^@]+@bücher\.example$`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	match, err := registry.Match("Alice@EXAMPLE.COM")
+	if err != nil || match.ID != "domain" {
+		t.Fatalf("Match(Alice@EXAMPLE.COM) = (%#v, %v), want domain", match, err)
+	}
+	idnMatch, err := registry.Match("reader@BÜCHER.EXAMPLE")
+	if err != nil || idnMatch.ID != "idn" {
+		t.Fatalf("Match(reader@BÜCHER.EXAMPLE) = (%#v, %v), want idn", idnMatch, err)
+	}
+}
+
+// TestLoadHandlesEmptyFileAndRejectsTrailingData checks startup resilience on empty JSON files.
+func TestLoadHandlesEmptyFileAndRejectsTrailingData(t *testing.T) {
+	emptyPath := filepath.Join(t.TempDir(), "empty.json")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(emptyPath)
+	if err != nil || len(loaded.List()) != 0 {
+		t.Fatalf("Load(empty) = (%#v, %v), want empty registry", loaded, err)
+	}
+
+	trailingPath := filepath.Join(t.TempDir(), "trailing.json")
+	if err := os.WriteFile(trailingPath, []byte("[] trailing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(trailingPath); err == nil {
+		t.Fatal("Load() accepted trailing non-JSON content")
 	}
 }
 
@@ -112,5 +159,41 @@ func TestRemovePersistsAndRejectsUnknownIDs(t *testing.T) {
 	}
 	if got := len(loaded.List()); got != 0 {
 		t.Fatalf("loaded subscription count = %d, want 0", got)
+	}
+}
+
+// TestEmailDomainFromPattern checks literal email domain extraction and validation.
+func TestEmailDomainFromPattern(t *testing.T) {
+	tests := []struct {
+		pattern string
+		want    string
+		wantErr bool
+	}{
+		{pattern: `^[^@]+@example\.com$`, want: "example.com"},
+		{pattern: `(?i)^[^@]+@example\.com$`, want: "example.com"},
+		{pattern: `^billing@example\.com$`, want: "example.com"},
+		{pattern: `^.+@bücher\.example$`, want: "xn--bcher-kva.example"},
+		{pattern: `^[^@]+@localhost$`, wantErr: true},
+		{pattern: `.*@example\.com`, wantErr: true},
+		{pattern: `^.*@.*$`, wantErr: true},
+		{pattern: `^.*@example\.com$|^.*@other\.com$`, wantErr: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.pattern, func(t *testing.T) {
+			got, err := EmailDomainFromPattern(test.pattern)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("EmailDomainFromPattern(%q) succeeded, want error", test.pattern)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("EmailDomainFromPattern(%q): %v", test.pattern, err)
+			}
+			if got != test.want {
+				t.Fatalf("EmailDomainFromPattern(%q) = %q, want %q", test.pattern, got, test.want)
+			}
+		})
 	}
 }

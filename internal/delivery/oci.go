@@ -3,10 +3,37 @@ package delivery
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/common"
 	"github.com/oracle/oci-go-sdk/v65/emaildataplane"
 )
+
+// ociHTTPClient pools TLS connections across outbound OCI Email Delivery submissions.
+var ociHTTPClient = newOCIHTTPClient()
+
+// newOCIHTTPClient constructs a shared HTTP client so per-request OCI clients do not leak transports.
+func newOCIHTTPClient() *http.Client {
+	var transport *http.Transport
+	if baseTransport, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = baseTransport.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+	transport.TLSHandshakeTimeout = 10 * time.Second
+
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // sendOCI submits a single-recipient message through OCI's signed Email Delivery API.
 func sendOCI(ctx context.Context, config OCIConfig, message Message) error {
@@ -22,10 +49,14 @@ func sendOCI(ctx context.Context, config OCIConfig, message Message) error {
 		config.PrivateKey,
 		passphrase,
 	)
+	if ok, err := common.IsConfigurationProviderValid(provider); !ok {
+		return validationError(fmt.Errorf("invalid OCI credentials: %w", err))
+	}
 	client, err := emaildataplane.NewEmailDPClientWithConfigurationProvider(provider)
 	if err != nil {
-		return fmt.Errorf("create OCI Email Delivery client: %w", err)
+		return validationError(fmt.Errorf("create OCI Email Delivery client: %w", err))
 	}
+	client.HTTPClient = ociHTTPClient
 
 	retryPolicy := common.NoRetryPolicy()
 	_, err = client.SubmitEmail(ctx, emaildataplane.SubmitEmailRequest{

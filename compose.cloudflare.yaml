@@ -1,0 +1,29 @@
+version: "3.8"
+
+services:
+  mail-gateway:
+    environment:
+      DNS_API_FILE: /run/secrets/cloudflare_dns_api_token
+      TLS_CERT_DIR: /var/lib/mail-gateway/certs
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      ACME_DIRECTORY_URL: ${ACME_DIRECTORY_URL:-}
+    ports:
+      - target: 2465
+        published: 465
+        protocol: tcp
+        mode: ingress
+      - target: 2993
+        published: 993
+        protocol: tcp
+        mode: ingress
+      - target: 2995
+        published: 995
+        protocol: tcp
+        mode: ingress
+    secrets:
+      - source: cloudflare-dns-api-token
+        target: cloudflare_dns_api_token
+
+secrets:
+  cloudflare-dns-api-token:
+    file: ${DNS_API_FILE:?Set DNS_API_FILE to the Cloudflare token file path}

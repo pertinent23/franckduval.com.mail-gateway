@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/emersion/go-imap/v2"
@@ -50,6 +51,146 @@ func TestLoginRoutesMailboxRequestToMatchedSubscription(t *testing.T) {
 	if snapshot.endpoint != subscription.MailboxURL || snapshot.protocol != "imap" ||
 		snapshot.email != "alice@example.test" || snapshot.operation != "STATUS" {
 		t.Fatalf("unexpected mailbox request: %#v", snapshot)
+	}
+}
+
+// TestFetchAndCopyDistinguishSeqSetFromUIDSet ensures FETCH 1 (UID) is not confused with UID FETCH 1.
+func TestFetchAndCopyDistinguishSeqSetFromUIDSet(t *testing.T) {
+	service := &testService{}
+	session := &Session{
+		ctx:          context.Background(),
+		email:        "alice@example.test",
+		mailbox:      "INBOX",
+		subscription: &registry.Subscription{ID: "mail", MailboxURL: "https://subscriber.test/mailbox"},
+		service:      service,
+	}
+
+	// Sequence-number FETCH asking for the UID data item must send "uid": false.
+	if err := session.Fetch(nil, imap.SeqSetNum(1, 2), &imap.FetchOptions{UID: true, Flags: true}); err != nil {
+		t.Fatal(err)
+	}
+	if gotUID, _ := service.lastInput()["uid"].(bool); gotUID {
+		t.Fatal("sequence-number FETCH (UID FLAGS) sent uid=true, want uid=false")
+	}
+
+	// UID FETCH must send "uid": true.
+	if err := session.Fetch(nil, imap.UIDSetNum(10, 20), &imap.FetchOptions{UID: true, Flags: true}); err != nil {
+		t.Fatal(err)
+	}
+	if gotUID, _ := service.lastInput()["uid"].(bool); !gotUID {
+		t.Fatal("UID FETCH sent uid=false, want uid=true")
+	}
+
+	// COPY vs UID COPY must pass "uid": false vs "uid": true.
+	if _, err := session.Copy(imap.SeqSetNum(1), "Archive"); err != nil {
+		t.Fatal(err)
+	}
+	if gotUID, _ := service.lastInput()["uid"].(bool); gotUID {
+		t.Fatal("sequence-number COPY sent uid=true, want uid=false")
+	}
+	if _, err := session.Copy(imap.UIDSetNum(42), "Archive"); err != nil {
+		t.Fatal(err)
+	}
+	if gotUID, _ := service.lastInput()["uid"].(bool); !gotUID {
+		t.Fatal("UID COPY sent uid=false, want uid=true")
+	}
+}
+
+// TestOperationErrorsAndReadOnlyEnforcement checks RFC response codes and EXAMINE protection.
+func TestOperationErrorsAndReadOnlyEnforcement(t *testing.T) {
+	service := &testService{executeErr: &backend.OperationError{Message: "Mailbox does not exist"}}
+	session := &Session{
+		ctx:          context.Background(),
+		email:        "alice@example.test",
+		mailbox:      "INBOX",
+		subscription: &registry.Subscription{ID: "mail", MailboxURL: "https://subscriber.test/mailbox"},
+		service:      service,
+	}
+
+	_, err := session.Copy(imap.SeqSetNum(1), "MissingFolder")
+	var imapErr *imap.Error
+	if !errors.As(err, &imapErr) || imapErr.Code != imap.ResponseCodeTryCreate {
+		t.Fatalf("Copy() to missing mailbox err = %#v, want NO [TRYCREATE]", err)
+	}
+
+	session.readOnly = true
+	err = session.Store(nil, imap.SeqSetNum(1), &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagSeen}}, &imap.StoreOptions{})
+	if !errors.As(err, &imapErr) || imapErr.Code != imap.ResponseCodeNoPerm {
+		t.Fatalf("Store() in read-only mode err = %#v, want NO [NOPERM]", err)
+	}
+}
+
+// TestPlaintextIMAPLoginWorksWithoutTLSAndHandlesMalformedMultipart exercises live IMAP wire commands.
+func TestPlaintextIMAPLoginWorksWithoutTLSAndHandlesMalformedMultipart(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	malformedMultipart := []byte("Content-Type: multipart/mixed; boundary=missing\r\nSubject: Broken\r\n\r\nno boundary parts here\r\n")
+	service := &testService{
+		fetchResult: []imapMessage{{
+			SequenceNumber: 1,
+			UID:            99,
+			Flags:          []imap.Flag{imap.FlagSeen},
+			RFC822Size:     1234,
+			Raw:            malformedMultipart,
+		}},
+	}
+	subscriptions := testRegistry{subscription: &registry.Subscription{
+		ID:         "mail",
+		AuthURL:    "https://subscriber.example.test/auth",
+		MailboxURL: "https://subscriber.example.test/mailbox",
+	}}
+	server := NewServer(subscriptions, service, nil)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(listener)
+	}()
+
+	client, err := imapclient.DialInsecure(listener.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Login("alice@example.test", "secret").Wait(); err != nil {
+		t.Fatalf("Login() over plaintext when TLS disabled failed: %v", err)
+	}
+	if _, err := client.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatalf("Select() failed: %v", err)
+	}
+
+	// Non-silent STORE must return untagged FETCH (FLAGS).
+	stored, err := client.Store(imap.SeqSetNum(1), &imap.StoreFlags{
+		Op:    imap.StoreFlagsAdd,
+		Flags: []imap.Flag{imap.FlagSeen},
+	}, nil).Collect()
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("non-silent Store() returned (%#v, %v), want 1 untagged FETCH update", stored, err)
+	}
+
+	// FETCH (BODYSTRUCTURE ENVELOPE RFC822.SIZE) on empty multipart must not panic or disconnect.
+	fetched, err := client.Fetch(imap.SeqSetNum(1), &imap.FetchOptions{
+		UID:           true,
+		RFC822Size:    true,
+		Envelope:      true,
+		BodyStructure: &imap.FetchItemBodyStructure{Extended: true},
+	}).Collect()
+	if err != nil || len(fetched) != 1 || fetched[0].RFC822Size != 1234 || fetched[0].BodyStructure == nil {
+		t.Fatalf("Fetch() on malformed multipart = (%#v, %v)", fetched, err)
+	}
+	if !strings.EqualFold(fetched[0].Envelope.Subject, "Broken") {
+		t.Fatalf("Envelope.Subject = %q, want Broken", fetched[0].Envelope.Subject)
+	}
+
+	_ = client.Close()
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveDone; err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve() error after close = %v", err)
 	}
 }
 

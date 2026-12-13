@@ -3,6 +3,8 @@ package imapserver
 import (
 	"context"
 	"sync"
+
+	"github.com/emersion/go-imap/v2"
 )
 
 // testService records authentication and mailbox callbacks for IMAP tests.
@@ -20,6 +22,7 @@ type testService struct {
 	operation    string
 	input        any
 	executeErr   error
+	fetchResult  []imapMessage
 }
 
 // Authenticate records credentials and returns the fixture's configured result.
@@ -34,7 +37,7 @@ func (service *testService) Authenticate(_ context.Context, endpoint, protocol, 
 	return service.authErr
 }
 
-// Execute records a mailbox callback and fills the fake STATUS response when requested.
+// Execute records a mailbox callback and fills fake protocol responses when requested.
 func (service *testService) Execute(_ context.Context, endpoint, protocol, email, operation string, input, output any) error {
 	service.mu.Lock()
 	service.endpoint = endpoint
@@ -43,16 +46,33 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 	service.operation = operation
 	service.input = input
 	executeErr := service.executeErr
+	fetchMessages := append([]imapMessage(nil), service.fetchResult...)
 	service.mu.Unlock()
 	if executeErr != nil {
 		return executeErr
 	}
-	if result, ok := output.(*statusData); ok {
+	switch result := output.(type) {
+	case *statusData:
 		messages := uint32(3)
 		result.NumMessages = &messages
 		result.UIDValidity = 12
+	case *selectResponse:
+		result.NumMessages = 1
+		result.UIDValidity = 12
+		result.UIDNext = 2
+		result.Flags = []imap.Flag{imap.FlagSeen}
+	case *fetchResponse:
+		result.Messages = fetchMessages
 	}
 	return nil
+}
+
+// lastInput returns the most recent callback input map captured by Execute.
+func (service *testService) lastInput() map[string]any {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	mapped, _ := service.input.(map[string]any)
+	return mapped
 }
 
 // snapshot returns a synchronized copy of the captured callback values.

@@ -13,6 +13,8 @@ type testService struct {
 	operations []string
 	lastInput  any
 	failAuth   bool
+	failQuit   bool
+	statSize   int64
 }
 
 // Authenticate records the call and optionally returns a controlled rejection.
@@ -32,9 +34,16 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 	defer service.mu.Unlock()
 	service.operations = append(service.operations, operation)
 	service.lastInput = input
+	if operation == "QUIT" && service.failQuit {
+		return errors.New("quit commit failed")
+	}
 	switch result := output.(type) {
 	case *StatResponse:
-		result.Count, result.Size = 2, 30
+		size := int64(30)
+		if service.statSize != 0 {
+			size = service.statSize
+		}
+		result.Count, result.Size = 2, size
 	case *MessagesResponse:
 		messages := []MessageSummary{
 			{ID: 1, UID: "uid-1", Size: 10},

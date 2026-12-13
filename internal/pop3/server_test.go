@@ -1,10 +1,13 @@
 package pop3
 
 import (
+	"context"
 	"crypto/tls"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/registry"
 )
@@ -50,6 +53,94 @@ func TestAuthenticationAndSessionLocalDeletion(t *testing.T) {
 	}
 	if input, ok := service.lastInput.(QuitInput); !ok || !reflect.DeepEqual(input.DeletedIDs, []int{2}) {
 		t.Fatalf("QUIT input = %#v, want deleted_ids [2]", service.lastInput)
+	}
+}
+
+// TestUserPreventsEnumerationAndPassPreservesLeadingSpaces verifies POP3 security and RFC 1939 parsing.
+func TestUserPreventsEnumerationAndPassPreservesLeadingSpaces(t *testing.T) {
+	service := &testService{}
+	server, _ := testServer(service)
+	client := newPipeClient(t, server)
+	defer client.conn.Close()
+
+	// Unknown user must not be revealed at USER time; rejection happens generically at PASS.
+	if got := client.command(t, "USER nonexistent@example.test"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("USER unknown response = %q, want generic +OK", got)
+	}
+	if got := client.command(t, "PASS anything"); got != "-ERR authentication failed" {
+		t.Fatalf("PASS unknown response = %q, want -ERR authentication failed", got)
+	}
+
+	// Password starting with spaces must keep those leading spaces after "PASS ".
+	if got := client.command(t, "USER user@example.test"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("USER response = %q", got)
+	}
+	if got := client.command(t, "PASS   leading-space"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("PASS response = %q", got)
+	}
+	if len(service.authArgs) != 5 || service.authArgs[4] != "  leading-space" {
+		t.Fatalf("captured password = %#v, want two leading spaces preserved", service.authArgs)
+	}
+}
+
+// TestQuitFailureStillClosesSessionAndStatClampsNegativeSize verifies RFC 1939 §6 and STAT bounds.
+func TestQuitFailureStillClosesSessionAndStatClampsNegativeSize(t *testing.T) {
+	service := &testService{failQuit: true, statSize: 5}
+	server, _ := testServer(service)
+	client := newPipeClient(t, server)
+	defer client.conn.Close()
+
+	authenticate(t, client)
+	if got := client.command(t, "DELE 2"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("DELE response = %q", got)
+	}
+	if got := client.command(t, "STAT"); got != "+OK 1 0" {
+		t.Fatalf("STAT clamped response = %q, want +OK 1 0", got)
+	}
+	if got := client.command(t, "QUIT"); !strings.HasPrefix(got, "-ERR") {
+		t.Fatalf("failed QUIT response = %q, want -ERR", got)
+	}
+	if _, err := client.reader.ReadByte(); err == nil {
+		t.Fatal("connection remained open after failed QUIT in TRANSACTION state")
+	}
+}
+
+// TestGracefulShutdownDrainsActiveSession verifies Server.Shutdown waits for active POP3 sessions.
+func TestGracefulShutdownDrainsActiveSession(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &testService{}
+	server, _ := testServer(service)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(listener)
+	}()
+
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	greeting := make([]byte, 64)
+	if _, err := conn.Read(greeting); err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_, _ = conn.Write([]byte("QUIT\r\n"))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := server.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown() error = %v", err)
+	}
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve() error after Shutdown = %v", err)
 	}
 }
 

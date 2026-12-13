@@ -7,8 +7,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"testing"
 
+	"github.com/pertinent23/franckduval.com.mail-gateway/internal/delivery"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/registry"
 )
 
@@ -104,7 +106,25 @@ func TestSendReturnsOnlySuccessResult(t *testing.T) {
 	}
 }
 
-// TestSendReturnsFalseOnDeliveryError checks failures return a single false flag.
+// TestSendReturnsBadRequestOnValidationFailure verifies 400 status for invalid message or config.
+func TestSendReturnsBadRequestOnValidationFailure(t *testing.T) {
+	handler, err := NewRouter(registry.NewRegistry(), delivery.Service{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"method":"smtp","config":{},"data":{"from":"bad","to":"alice@example.test","subject":"Hi","text":"Body"}}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBufferString(body)))
+	var result map[string]bool
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusBadRequest || len(result) != 1 || result["success"] {
+		t.Fatalf("send validation status=%d body=%s, want 400 {\"success\":false}", response.Code, response.Body.String())
+	}
+}
+
+// TestSendReturnsFalseOnDeliveryError checks transport failures return 502 with a single false flag.
 func TestSendReturnsFalseOnDeliveryError(t *testing.T) {
 	handler, err := NewRouter(registry.NewRegistry(), &testSender{err: errors.New("delivery failed")})
 	if err != nil {
@@ -136,5 +156,70 @@ func TestSendInvalidJSONReturnsOnlyFailureFlag(t *testing.T) {
 	}
 	if response.Code != http.StatusBadRequest || len(result) != 1 || result["success"] {
 		t.Fatalf("send response status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+// TestSubscriptionProvisionsCertificateAndPrunesOnRemoval checks Auto-TLS lifecycle hooks.
+func TestSubscriptionProvisionsCertificateAndPrunesOnRemoval(t *testing.T) {
+	subscriptions := registry.NewRegistry()
+	provisioner := &testTLSProvisioner{}
+	handler, err := NewRouterWithTLSProvisioner(subscriptions, &testSender{}, provisioner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{
+		"id":"billing",
+		"pattern":"^[^@]+@example\\.com$",
+		"inbound_url":"https://billing.test/inbound",
+		"auth_url":"https://billing.test/auth",
+		"mailbox_url":"https://billing.test/mailbox"
+	}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/subscriptions", bytes.NewBufferString(body)))
+	if response.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusCreated, response.Body.String())
+	}
+	if provisioner.domain != "example.com" || provisioner.calls != 1 {
+		t.Fatalf("provisioned domain = %q calls = %d", provisioner.domain, provisioner.calls)
+	}
+
+	// Duplicate ID must be rejected with 409 BEFORE calling EnsureCertificate again.
+	duplicate := httptest.NewRecorder()
+	handler.ServeHTTP(duplicate, httptest.NewRequest(http.MethodPost, "/v1/subscriptions", bytes.NewBufferString(body)))
+	if duplicate.Code != http.StatusConflict || provisioner.calls != 1 {
+		t.Fatalf("duplicate status = %d calls = %d, want 409 without extra TLS provisioning", duplicate.Code, provisioner.calls)
+	}
+
+	removed := httptest.NewRecorder()
+	handler.ServeHTTP(removed, httptest.NewRequest(http.MethodDelete, "/v1/subscriptions/billing", nil))
+	if removed.Code != http.StatusNoContent || !reflect.DeepEqual(provisioner.retained, []string{}) {
+		t.Fatalf("remove status = %d retained = %#v", removed.Code, provisioner.retained)
+	}
+}
+
+// TestSubscriptionIsNotStoredWhenCertificateProvisioningFails verifies atomic failure before persistence.
+func TestSubscriptionIsNotStoredWhenCertificateProvisioningFails(t *testing.T) {
+	subscriptions := registry.NewRegistry()
+	provisioner := &testTLSProvisioner{err: errors.New("ACME unavailable")}
+	handler, err := NewRouterWithTLSProvisioner(subscriptions, &testSender{}, provisioner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := `{
+		"id":"billing",
+		"pattern":"^[^@]+@example\\.com$",
+		"inbound_url":"https://billing.test/inbound",
+		"auth_url":"https://billing.test/auth",
+		"mailbox_url":"https://billing.test/mailbox"
+	}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/subscriptions", bytes.NewBufferString(body)))
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d; body=%s", response.Code, http.StatusBadGateway, response.Body.String())
+	}
+	if len(subscriptions.List()) != 0 {
+		t.Fatalf("subscription count = %d, want 0", len(subscriptions.List()))
 	}
 }

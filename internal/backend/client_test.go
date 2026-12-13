@@ -43,6 +43,41 @@ func TestAuthenticatePostsCredentialsAndRejectsBadCredentials(t *testing.T) {
 	}
 }
 
+// TestClientDoesNotFollowRedirects prevents leaking callbacks or credentials across HTTP redirects.
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	redirected := false
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		redirected = true
+		_, _ = writer.Write([]byte(`{"authenticated":true}`))
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, target.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	err := NewClient(0).Authenticate(context.Background(), redirector.URL, "imap", "user@example.test", "user@example.test", "secret")
+	var serviceErr *ServiceError
+	if err == nil || redirected || !errors.As(err, &serviceErr) || serviceErr.StatusCode != http.StatusFound {
+		t.Fatalf("Authenticate() redirect result: err=%v redirected=%v", err, redirected)
+	}
+}
+
+// TestExecuteReturnsOperationErrorOnSubscriberRejection verifies typed application errors.
+func TestExecuteReturnsOperationErrorOnSubscriberRejection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		_, _ = writer.Write([]byte(`{"ok":false,"error":"no such mailbox"}`))
+	}))
+	defer server.Close()
+
+	err := NewClient(0).Execute(context.Background(), server.URL, "imap", "user@example.test", "SELECT", nil, nil)
+	var opErr *OperationError
+	if !errors.As(err, &opErr) || opErr.Message != "no such mailbox" {
+		t.Fatalf("Execute() error = %#v, want OperationError(no such mailbox)", err)
+	}
+}
+
 // TestExecuteDecodesEnvelopeData checks mailbox request fields and response decoding.
 func TestExecuteDecodesEnvelopeData(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

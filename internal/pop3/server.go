@@ -22,6 +22,7 @@ const (
 	// DefaultMaxLine is the maximum accepted length of a POP3 command line.
 	DefaultMaxLine = 512
 	defaultTimeout = 5 * time.Minute
+	tlsTimeout     = 15 * time.Second
 )
 
 // Matcher finds the subscription responsible for a POP3 email address.
@@ -54,16 +55,44 @@ func NewServer(matcher Matcher, service Service, configs ...Config) *Server {
 	if config.TLSConfig != nil {
 		config.TLSConfig = config.TLSConfig.Clone()
 	}
-	return &Server{matcher: matcher, service: service, config: config}
+	return &Server{
+		matcher:   matcher,
+		service:   service,
+		config:    config,
+		listeners: make(map[net.Listener]struct{}),
+		conns:     make(map[net.Conn]context.CancelFunc),
+	}
 }
 
 // Serve accepts connections until the listener returns a non-temporary error.
 // A TLS listener can be passed directly for implicit TLS.
 func (s *Server) Serve(listener net.Listener) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	if s.listeners == nil {
+		s.listeners = make(map[net.Listener]struct{})
+	}
+	s.listeners[listener] = struct{}{}
+	s.wg.Add(1)
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.listeners, listener)
+		s.mu.Unlock()
+		s.wg.Done()
+	}()
+
 	var delay time.Duration
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if s.isClosed() && errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			var temporary interface{ Temporary() bool }
 			if errors.As(err, &temporary) && temporary.Temporary() {
 				if delay == 0 {
@@ -80,7 +109,97 @@ func (s *Server) Serve(listener net.Listener) error {
 			return err
 		}
 		delay = 0
-		go s.serveConn(conn)
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		go func() {
+			defer s.wg.Done()
+			s.serveConn(conn)
+		}()
+	}
+}
+
+// Shutdown stops accepting new POP3 connections and waits for active sessions
+// (including in-flight QUIT deletion commits) to complete until ctx expires.
+func (s *Server) Shutdown(ctx context.Context) error {
+	var closeErr error
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		for ln := range s.listeners {
+			if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) && closeErr == nil {
+				closeErr = err
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.wg.Wait()
+	}()
+
+	select {
+	case <-done:
+		return closeErr
+	case <-ctx.Done():
+		s.closeActiveConns()
+		return ctx.Err()
+	}
+}
+
+// Close immediately closes all POP3 listeners and active client connections.
+func (s *Server) Close() error {
+	var closeErr error
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		for ln := range s.listeners {
+			if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) && closeErr == nil {
+				closeErr = err
+			}
+		}
+	}
+	s.mu.Unlock()
+	s.closeActiveConns()
+	return closeErr
+}
+
+// isClosed reports whether Shutdown or Close has been called on the server.
+func (s *Server) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+// closeActiveConns cancels and closes all currently tracked POP3 sessions.
+func (s *Server) closeActiveConns() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for conn, cancel := range s.conns {
+		cancel()
+		_ = conn.Close()
+	}
+}
+
+// trackConn registers an active connection and returns its cleanup callback.
+func (s *Server) trackConn(conn net.Conn, cancel context.CancelFunc) func() {
+	s.mu.Lock()
+	if s.conns == nil {
+		s.conns = make(map[net.Conn]context.CancelFunc)
+	}
+	s.conns[conn] = cancel
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
 	}
 }
 
@@ -89,6 +208,20 @@ func (s *Server) serveConn(conn net.Conn) {
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	untrack := s.trackConn(conn, cancel)
+	defer untrack()
+
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		if err := conn.SetDeadline(time.Now().Add(tlsTimeout)); err != nil {
+			return
+		}
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return
+		}
+		if err := conn.SetDeadline(time.Time{}); err != nil {
+			return
+		}
+	}
 
 	session := session{
 		server:    s,
@@ -98,10 +231,7 @@ func (s *Server) serveConn(conn net.Conn) {
 		ctx:       ctx,
 		tlsActive: isTLS(conn),
 	}
-	if _, err := fmt.Fprint(session.writer, "+OK POP3 server ready\r\n"); err != nil {
-		return
-	}
-	if session.writer.Flush() != nil {
+	if err := session.reply("+OK POP3 server ready\r\n"); err != nil {
 		return
 	}
 	session.run()
@@ -124,6 +254,10 @@ func (s *session) run() {
 				}
 				continue
 			}
+			if errors.Is(err, errLineTooLongFatal) {
+				_ = s.reply("-ERR command line too long\r\n")
+				return
+			}
 			return
 		}
 		command, argument := splitCommand(line)
@@ -140,26 +274,39 @@ func (s *session) run() {
 	}
 }
 
-// errLineTooLong identifies a POP3 command line that exceeds the configured limit.
-var errLineTooLong = errors.New("POP3 command line too long")
+var (
+	// errLineTooLong identifies a recoverable overlong POP3 command line.
+	errLineTooLong = errors.New("POP3 command line too long")
+	// errLineTooLongFatal terminates connections streaming unbounded data without CRLF.
+	errLineTooLongFatal = errors.New("POP3 command line exceeded hard limit")
+)
 
 // readLine reads one bounded command line and refreshes the idle deadline.
 func (s *session) readLine() (string, error) {
 	if err := s.conn.SetReadDeadline(time.Now().Add(s.server.config.IdleTimeout)); err != nil {
 		return "", err
 	}
+	maxDiscard := s.server.config.MaxLineSize * 8
+	if maxDiscard < 4096 {
+		maxDiscard = 4096
+	}
 	var line []byte
+	readCount := 0
 	overlong := false
 	for {
 		b, err := s.reader.ReadByte()
 		if err != nil {
 			return "", err
 		}
+		readCount++
 		if b == '\n' {
 			if overlong {
 				return "", errLineTooLong
 			}
 			return strings.TrimSuffix(string(line), "\r"), nil
+		}
+		if readCount > maxDiscard {
+			return "", errLineTooLongFatal
 		}
 		if len(line) >= s.server.config.MaxLineSize {
 			overlong = true
@@ -169,16 +316,21 @@ func (s *session) readLine() (string, error) {
 	}
 }
 
-// splitCommand separates a command token from its optional argument.
+// splitCommand separates a command token from its optional argument, preserving
+// leading spaces in PASS passwords after the single RFC 1939 separator space.
 func splitCommand(line string) (string, string) {
-	line = strings.TrimLeft(line, " \t")
-	if line == "" {
+	trimmed := strings.TrimLeft(line, " \t")
+	if trimmed == "" {
 		return "", ""
 	}
-	if index := strings.IndexAny(line, " \t"); index >= 0 {
-		return strings.ToUpper(line[:index]), strings.TrimLeft(line[index:], " \t")
+	if index := strings.IndexAny(trimmed, " \t"); index >= 0 {
+		command := strings.ToUpper(trimmed[:index])
+		if command == "PASS" {
+			return command, trimmed[index+1:]
+		}
+		return command, strings.TrimLeft(trimmed[index:], " \t")
 	}
-	return strings.ToUpper(line), ""
+	return strings.ToUpper(trimmed), ""
 }
 
 // handle validates a command, performs its mailbox operation, and writes its response.
@@ -199,15 +351,13 @@ func (s *session) handle(command, argument string) (bool, error) {
 		if s.auth {
 			return false, s.reply("-ERR already authenticated\r\n")
 		}
+		argument = strings.TrimSpace(argument)
 		if argument == "" {
 			return false, s.reply("-ERR email address required\r\n")
 		}
-		sub, err := s.server.matcher.Match(argument)
-		if err != nil || sub == nil {
-			s.user, s.sub = "", nil
-			return false, s.reply("-ERR no matching account\r\n")
-		}
-		s.user, s.sub = argument, sub
+		// Defer subscription lookup until PASS so unauthenticated clients cannot enumerate accounts.
+		s.user = argument
+		s.sub = nil
 		return false, s.reply("+OK user accepted\r\n")
 	case "PASS":
 		if s.auth {
@@ -216,12 +366,19 @@ func (s *session) handle(command, argument string) (bool, error) {
 		if s.server.config.TLSConfig != nil && !s.tlsActive {
 			return false, s.reply("-ERR TLS required before authentication\r\n")
 		}
-		if s.user == "" || s.sub == nil {
+		if s.user == "" {
 			return false, s.reply("-ERR send USER first\r\n")
 		}
-		if err := s.server.service.Authenticate(s.ctx, s.sub.AuthURL, Protocol, s.user, s.user, argument); err != nil {
+		sub, err := s.server.matcher.Match(s.user)
+		if err != nil || sub == nil || sub.AuthURL == "" {
+			s.user, s.sub = "", nil
 			return false, s.reply("-ERR authentication failed\r\n")
 		}
+		if err := s.server.service.Authenticate(s.ctx, sub.AuthURL, Protocol, s.user, s.user, argument); err != nil {
+			s.user, s.sub = "", nil
+			return false, s.reply("-ERR authentication failed\r\n")
+		}
+		s.sub = sub
 		s.auth = true
 		s.deleted = make(map[int]int64)
 		return false, s.reply("+OK authentication successful\r\n")
@@ -238,7 +395,8 @@ func (s *session) handle(command, argument string) (bool, error) {
 		}
 		sort.Ints(ids)
 		if err := s.execute("QUIT", QuitInput{DeletedIDs: ids}, nil); err != nil {
-			return false, s.operationError()
+			// RFC 1939 §6: QUIT in TRANSACTION state enters UPDATE state and always closes the session.
+			return true, s.operationError()
 		}
 		return true, s.reply("+OK goodbye\r\n")
 	}
@@ -263,6 +421,9 @@ func (s *session) handle(command, argument string) (bool, error) {
 		if count < 0 {
 			count = 0
 		}
+		if size < 0 {
+			size = 0
+		}
 		return false, s.reply(fmt.Sprintf("+OK %d %d\r\n", count, size))
 	case "LIST":
 		return false, s.list(argument, false)
@@ -284,6 +445,9 @@ func (s *session) handle(command, argument string) (bool, error) {
 			return false, s.reply("-ERR no such message\r\n")
 		}
 		size := result.Message.Size
+		if size <= 0 && len(result.Message.Raw) > 0 {
+			size = int64(len(result.Message.Raw))
+		}
 		return false, s.replyAndMultiline(fmt.Sprintf("+OK %d octets\r\n", size), result.Message.Raw)
 	case "TOP":
 		fields := strings.Fields(argument)
@@ -345,7 +509,7 @@ func (s *session) handle(command, argument string) (bool, error) {
 	}
 }
 
-// startTLS upgrades the current connection before authentication.
+// startTLS upgrades the current connection before authentication and resets pre-TLS session state.
 func (s *session) startTLS(argument string) (bool, error) {
 	if argument != "" {
 		return false, s.reply("-ERR STLS takes no arguments\r\n")
@@ -356,10 +520,13 @@ func (s *session) startTLS(argument string) (bool, error) {
 	if s.tlsActive || s.server.config.TLSConfig == nil {
 		return false, s.reply("-ERR TLS unavailable\r\n")
 	}
+	if s.reader.Buffered() > 0 {
+		return true, s.reply("-ERR command pipelining is not allowed during STLS\r\n")
+	}
 	if err := s.reply("+OK begin TLS negotiation\r\n"); err != nil {
 		return false, err
 	}
-	if err := s.conn.SetDeadline(time.Now().Add(15 * time.Second)); err != nil {
+	if err := s.conn.SetDeadline(time.Now().Add(tlsTimeout)); err != nil {
 		return true, err
 	}
 	tlsConn := tls.Server(s.conn, s.server.config.TLSConfig)
@@ -369,6 +536,9 @@ func (s *session) startTLS(argument string) (bool, error) {
 	if err := tlsConn.SetDeadline(time.Time{}); err != nil {
 		return true, err
 	}
+	// RFC 2595 §4: discard any session state gathered prior to TLS negotiation.
+	s.user = ""
+	s.sub = nil
 	s.conn = tlsConn
 	s.reader = bufio.NewReader(tlsConn)
 	s.writer = bufio.NewWriter(tlsConn)
@@ -452,7 +622,7 @@ func (s *session) isDeleted(id int) bool {
 
 // execute delegates a POP3 mailbox operation to the matched subscriber.
 func (s *session) execute(operation string, input, output any) error {
-	if s.sub == nil {
+	if s.sub == nil || s.sub.MailboxURL == "" {
 		return errors.New("no selected subscription")
 	}
 	return s.server.service.Execute(s.ctx, s.sub.MailboxURL, Protocol, s.user, operation, input, output)

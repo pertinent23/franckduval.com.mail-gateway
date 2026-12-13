@@ -3,12 +3,15 @@ package delivery
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
 	"net/mail"
 	"net/smtp"
@@ -71,24 +74,30 @@ func sendSMTP(ctx context.Context, config SMTPConfig, message Message) error {
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("finish SMTP message: %w", err)
 	}
-	if err := client.Quit(); err != nil {
-		return fmt.Errorf("send email via SMTP: %w", err)
-	}
+	// Once DATA closes with 250 OK, OCI has accepted the message; ignore post-commit QUIT disconnects.
+	_ = client.Quit()
 	return nil
 }
 
-// buildMIMEMessage serializes text, HTML, or multipart-alternative email content.
+// buildMIMEMessage serializes text, HTML, or multipart-alternative email content
+// with RFC 5322 required headers and quoted-printable line-length safety.
 func buildMIMEMessage(message Message) ([]byte, error) {
 	from, err := mail.ParseAddress(message.From)
 	if err != nil {
-		return nil, fmt.Errorf("parse sender address: %w", err)
+		return nil, validationError(fmt.Errorf("parse sender address: %w", err))
 	}
 	to, err := mail.ParseAddress(message.To)
 	if err != nil {
-		return nil, fmt.Errorf("parse recipient address: %w", err)
+		return nil, validationError(fmt.Errorf("parse recipient address: %w", err))
+	}
+	msgID, err := generateHeaderMessageID(from.Address)
+	if err != nil {
+		return nil, fmt.Errorf("generate Message-ID header: %w", err)
 	}
 
 	var body bytes.Buffer
+	body.WriteString("Date: " + time.Now().UTC().Format(time.RFC1123Z) + "\r\n")
+	body.WriteString("Message-ID: " + msgID + "\r\n")
 	body.WriteString("From: " + from.String() + "\r\n")
 	body.WriteString("To: " + to.String() + "\r\n")
 	body.WriteString("Subject: " + mime.QEncoding.Encode("UTF-8", message.Subject) + "\r\n")
@@ -98,17 +107,17 @@ func buildMIMEMessage(message Message) ([]byte, error) {
 		writer := multipart.NewWriter(&body)
 		body.WriteString("Content-Type: multipart/alternative; boundary=" + writer.Boundary() + "\r\n\r\n")
 		for _, part := range []mimeBodyPart{
-			{"text/plain; charset=UTF-8", message.Text},
-			{"text/html; charset=UTF-8", message.HTML},
+			{contentType: "text/plain; charset=UTF-8", content: message.Text},
+			{contentType: "text/html; charset=UTF-8", content: message.HTML},
 		} {
 			header := textproto.MIMEHeader{}
 			header.Set("Content-Type", part.contentType)
-			header.Set("Content-Transfer-Encoding", "8bit")
+			header.Set("Content-Transfer-Encoding", "quoted-printable")
 			partWriter, err := writer.CreatePart(header)
 			if err != nil {
 				return nil, fmt.Errorf("create MIME body part: %w", err)
 			}
-			if _, err := partWriter.Write([]byte(normalizeCRLF(part.content))); err != nil {
+			if err := writeQuotedPrintable(partWriter, part.content); err != nil {
 				return nil, fmt.Errorf("write MIME body part: %w", err)
 			}
 		}
@@ -120,17 +129,46 @@ func buildMIMEMessage(message Message) ([]byte, error) {
 
 	if message.Text != "" {
 		body.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-		body.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
-		body.WriteString(normalizeCRLF(message.Text))
+		body.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+		if err := writeQuotedPrintable(&body, message.Text); err != nil {
+			return nil, fmt.Errorf("encode plain-text body: %w", err)
+		}
 		return body.Bytes(), nil
 	}
 	if message.HTML != "" {
 		body.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
-		body.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
-		body.WriteString(normalizeCRLF(message.HTML))
+		body.WriteString("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+		if err := writeQuotedPrintable(&body, message.HTML); err != nil {
+			return nil, fmt.Errorf("encode HTML body: %w", err)
+		}
 		return body.Bytes(), nil
 	}
-	return nil, errors.New("text or html body is required")
+	return nil, validationError(errors.New("text or html body is required"))
+}
+
+// writeQuotedPrintable encodes text using quoted-printable with CRLF line breaks
+// so every transmitted line satisfies RFC 5321's 998-octet maximum length.
+func writeQuotedPrintable(destination io.Writer, content string) error {
+	qpWriter := quotedprintable.NewWriter(destination)
+	qpWriter.Binary = false
+	if _, err := io.WriteString(qpWriter, normalizeCRLF(content)); err != nil {
+		_ = qpWriter.Close()
+		return err
+	}
+	return qpWriter.Close()
+}
+
+// generateHeaderMessageID builds an RFC 5322 Message-ID scoped to the sender domain.
+func generateHeaderMessageID(fromAddress string) (string, error) {
+	var randomBytes [16]byte
+	if _, err := rand.Read(randomBytes[:]); err != nil {
+		return "", err
+	}
+	domain := "mail-gateway"
+	if at := strings.LastIndexByte(fromAddress, '@'); at >= 0 && at+1 < len(fromAddress) {
+		domain = fromAddress[at+1:]
+	}
+	return "<" + hex.EncodeToString(randomBytes[:]) + "@" + domain + ">", nil
 }
 
 // normalizeCRLF converts all supported newline forms to RFC-compliant CRLF.

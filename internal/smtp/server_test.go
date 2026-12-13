@@ -1,6 +1,7 @@
 package smtpserver
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"net"
@@ -12,7 +13,7 @@ import (
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/registry"
 )
 
-// TestSessionDeliversMessageToMatchedSubscriber checks routing and inbound payload construction.
+// TestSessionDeliversMessageToMatchedSubscriber checks routing and deterministic message_id across retries.
 func TestSessionDeliversMessageToMatchedSubscriber(t *testing.T) {
 	client := &testDeliveryClient{response: backend.DeliveryResponse{Accepted: true}}
 	session := &Session{
@@ -33,12 +34,28 @@ func TestSessionDeliversMessageToMatchedSubscriber(t *testing.T) {
 	if err := session.Data(strings.NewReader(message)); err != nil {
 		t.Fatal(err)
 	}
-	delivery := client.delivery()
-	if delivery.Sender != "sender@example.test" || delivery.Recipient != "billing@example.test" {
-		t.Fatalf("unexpected envelope: %#v", delivery)
+	firstDelivery := client.delivery()
+	if firstDelivery.Sender != "sender@example.test" || firstDelivery.Recipient != "billing@example.test" {
+		t.Fatalf("unexpected envelope: %#v", firstDelivery)
 	}
-	if string(delivery.Raw) != message || delivery.MessageID == "" {
-		t.Fatalf("unexpected message delivery: %#v", delivery)
+	if string(firstDelivery.Raw) != message || firstDelivery.MessageID == "" {
+		t.Fatalf("unexpected message delivery: %#v", firstDelivery)
+	}
+
+	// Simulate an MTA retry of the exact same message in a new transaction: message_id must match.
+	session.Reset()
+	if err := session.Mail("SENDER@example.test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Rcpt("billing@example.test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Data(strings.NewReader(message)); err != nil {
+		t.Fatal(err)
+	}
+	retryDelivery := client.delivery()
+	if retryDelivery.MessageID != firstDelivery.MessageID {
+		t.Fatalf("retry MessageID = %q, want stable %q", retryDelivery.MessageID, firstDelivery.MessageID)
 	}
 }
 
@@ -77,8 +94,8 @@ func TestSessionMapsTemporarySubscriberFailure(t *testing.T) {
 	}
 }
 
-// TestSMTPServerAcceptsProtocolTransaction exercises a complete SMTP message transaction.
-func TestSMTPServerAcceptsProtocolTransaction(t *testing.T) {
+// TestSMTPServerAcceptsProtocolTransactionAndRejectsOversizedWith552 exercises live SMTP transactions.
+func TestSMTPServerAcceptsProtocolTransactionAndRejectsOversizedWith552(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -120,13 +137,32 @@ func TestSMTPServerAcceptsProtocolTransaction(t *testing.T) {
 	if err := data.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := connection.Quit(); err != nil {
-		t.Fatal(err)
-	}
 	delivery := client.delivery()
 	if delivery.Recipient != "billing@example.test" || string(delivery.Raw) != message {
 		t.Fatalf("unexpected delivered message: %#v", delivery)
 	}
+
+	// Verify messages > 25 MiB return permanent SMTP 552 instead of temporary 451.
+	if err := connection.Mail("sender@example.test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := connection.Rcpt("billing@example.test", nil); err != nil {
+		t.Fatal(err)
+	}
+	oversizedData, err := connection.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversizedLine := []byte(strings.Repeat("A", 78) + "\r\n")
+	oversizedPayload := bytes.Repeat(oversizedLine, (maxMessageSize/len(oversizedLine))+10)
+	_, _ = oversizedData.Write(oversizedPayload)
+	err = oversizedData.Close()
+	var smtpErr *smtp.SMTPError
+	if !errors.As(err, &smtpErr) || smtpErr.Code != 552 {
+		t.Fatalf("oversized DATA Close() error = %v, want SMTP 552", err)
+	}
+
+	_ = connection.Quit()
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}

@@ -12,6 +12,7 @@ services:
       SMTPS_ADDR: ":2465"
       IMAPS_ADDR: ":2993"
       POP3S_ADDR: ":2995"
+      SMTP_DOMAIN: ${SMTP_DOMAIN:-mail-gateway}
       GIN_MODE: release
     ports:
       - target: 2525
@@ -34,6 +35,13 @@ services:
       private:
         aliases:
           - mail-gateway
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/mail-gateway", "-healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     deploy:
       replicas: 1
       restart_policy:

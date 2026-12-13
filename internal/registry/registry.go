@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -44,9 +45,18 @@ func Load(filePath string) (*Registry, error) {
 	defer file.Close()
 
 	var subscriptions []*Subscription
-	if err := json.NewDecoder(file).Decode(&subscriptions); err != nil {
+	decoder := json.NewDecoder(file)
+	if err := decoder.Decode(&subscriptions); err != nil {
+		if errors.Is(err, io.EOF) {
+			return registry, nil
+		}
 		return nil, fmt.Errorf("decode subscriptions file: %w", err)
 	}
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, errors.New("decode subscriptions file: unexpected trailing content")
+	}
+
 	ids := make(map[string]struct{}, len(subscriptions))
 	for _, subscription := range subscriptions {
 		if err := compile(subscription); err != nil {
@@ -59,6 +69,27 @@ func Load(filePath string) (*Registry, error) {
 	}
 	registry.subscriptions = subscriptions
 	return registry, nil
+}
+
+// Validate checks that a subscription has valid fields, a valid regexp, and a unique ID.
+func (registry *Registry) Validate(subscription *Subscription) error {
+	if subscription == nil {
+		return errors.New("subscription is required")
+	}
+	candidate := *subscription
+	if err := compile(&candidate); err != nil {
+		return err
+	}
+
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+
+	for _, existing := range registry.subscriptions {
+		if existing.ID == candidate.ID {
+			return ErrDuplicateID
+		}
+	}
+	return nil
 }
 
 // Register appends a uniquely identified subscription and persists the new state.
@@ -85,13 +116,18 @@ func (registry *Registry) Register(subscription *Subscription) error {
 }
 
 // Match returns the first registered subscription whose pattern matches email.
+// Email domains are normalized case-insensitively across ASCII/IDNA and Unicode forms.
 func (registry *Registry) Match(email string) (*Subscription, error) {
+	candidates := emailMatchCandidates(email)
+
 	registry.mu.RLock()
 	defer registry.mu.RUnlock()
 
 	for _, subscription := range registry.subscriptions {
-		if subscription.regex.MatchString(email) {
-			return subscription, nil
+		for _, candidate := range candidates {
+			if subscription.regex.MatchString(candidate) {
+				return subscription, nil
+			}
 		}
 	}
 	return nil, ErrSubscriptionNotFound

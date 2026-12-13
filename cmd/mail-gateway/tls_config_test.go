@@ -61,3 +61,22 @@ func TestLoadTLSConfigRejectsInvalidFiles(t *testing.T) {
 		t.Fatal("loadTLSConfig() accepted invalid TLS files")
 	}
 }
+
+// TestHealthcheckURLResolvesWildcardAndLoopbackListeners verifies probe URL generation.
+func TestHealthcheckURLResolvesWildcardAndLoopbackListeners(t *testing.T) {
+	cases := map[string]string{
+		":8080":          "http://127.0.0.1:8080/healthz",
+		"0.0.0.0:9090":   "http://127.0.0.1:9090/healthz",
+		"[::]:8080":      "http://127.0.0.1:8080/healthz",
+		"127.0.0.1:8081": "http://127.0.0.1:8081/healthz",
+	}
+	for input, expected := range cases {
+		got, err := healthcheckURL(input)
+		if err != nil || got != expected {
+			t.Fatalf("healthcheckURL(%q) = (%q, %v), want (%q, nil)", input, got, err, expected)
+		}
+	}
+	if _, err := healthcheckURL("invalid"); err == nil {
+		t.Fatal("healthcheckURL() accepted an address without a port")
+	}
+}
