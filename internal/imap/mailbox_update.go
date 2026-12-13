@@ -22,8 +22,14 @@ func writeUpdates(writer *imapserver.UpdateWriter, updates []mailboxUpdate) erro
 		var err error
 		switch update.Type {
 		case "expunge":
+			if update.SequenceNumber == 0 {
+				continue
+			}
 			err = writer.WriteExpunge(update.SequenceNumber)
 		case "flags":
+			if update.SequenceNumber == 0 {
+				continue
+			}
 			err = writer.WriteMessageFlags(update.SequenceNumber, update.UID, update.Flags)
 		case "exists":
 			err = writer.WriteNumMessages(update.Count)

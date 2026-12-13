@@ -59,8 +59,16 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 			result.Messages = messages
 		}
 	case *MessageResponse:
-		selected := input.(MessageIDInput).ID
-		result.Message = Message{ID: selected, UID: "uid", Size: 15, Raw: []byte(".hello\r\nbody\r\n")}
+		var selected int
+		switch typed := input.(type) {
+		case MessageIDInput:
+			selected = typed.ID
+		case TopInput:
+			selected = typed.ID
+		}
+		if selected == 1 || selected == 2 {
+			result.Message = Message{ID: selected, UID: "uid", Size: 15, Raw: []byte(".hello\r\nbody\r\n")}
+		}
 	}
 	if endpoint != "https://mailbox.test" || protocol != Protocol || email != "user@example.test" {
 		return errors.New("unexpected mailbox route")

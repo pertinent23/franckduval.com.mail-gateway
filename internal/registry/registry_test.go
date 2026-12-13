@@ -241,6 +241,8 @@ func TestEmailDomainFromPattern(t *testing.T) {
 	}{
 		{pattern: `^[^@]+@example\.com$`, want: "example.com"},
 		{pattern: `(?i)^[^@]+@example\.com$`, want: "example.com"},
+		{pattern: `(?i)^[^@]+@franckduval\.com$`, want: "franckduval.com"},
+		{pattern: `(?i)^.+@bücher\.example$`, want: "xn--bcher-kva.example"},
 		{pattern: `^billing@example\.com$`, want: "example.com"},
 		{pattern: `^.+@bücher\.example$`, want: "xn--bcher-kva.example"},
 		{pattern: `^[^@]+@localhost$`, wantErr: true},

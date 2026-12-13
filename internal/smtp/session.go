@@ -27,9 +27,16 @@ func (session *Session) Mail(from string, _ *smtp.MailOptions) error {
 	return nil
 }
 
-// Rcpt accepts a recipient only when a configured subscription matches it.
+// Rcpt accepts a syntactically valid recipient only when a configured subscription matches it.
 func (session *Session) Rcpt(to string, _ *smtp.RcptOptions) error {
 	to = strings.TrimSpace(to)
+	if !isValidEnvelopeRecipient(to) {
+		return &smtp.SMTPError{
+			Code:         550,
+			EnhancedCode: smtp.EnhancedCode{5, 1, 1},
+			Message:      "recipient not handled by this server",
+		}
+	}
 	subscription, err := session.registry.Match(to)
 	if err != nil || subscription == nil {
 		return &smtp.SMTPError{
@@ -46,7 +53,7 @@ func (session *Session) Rcpt(to string, _ *smtp.RcptOptions) error {
 		}
 	}
 	for _, existing := range session.recipients {
-		if existing.address == to {
+		if sameEmailAddress(existing.address, to) {
 			return nil
 		}
 	}
@@ -147,7 +154,7 @@ func (session *Session) Logout() error {
 // subsequent MTA retries of the same message share one stable message_id.
 func computeDeliveryID(sender string, rawMessage []byte) string {
 	digest := sha256.New()
-	digest.Write([]byte(strings.ToLower(sender)))
+	digest.Write([]byte(canonicalEmailKey(sender)))
 	digest.Write([]byte{0})
 	digest.Write(rawMessage)
 	sum := digest.Sum(nil)

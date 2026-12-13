@@ -441,12 +441,15 @@ func (s *session) handle(command, argument string) (bool, error) {
 		if err := s.execute("RETR", MessageIDInput{ID: id}, &result); err != nil {
 			return false, s.operationError()
 		}
-		if result.Message.ID == 0 {
+		if result.Message.ID != id {
 			return false, s.reply("-ERR no such message\r\n")
 		}
 		size := result.Message.Size
 		if size <= 0 && len(result.Message.Raw) > 0 {
 			size = int64(len(result.Message.Raw))
+		}
+		if size < 0 {
+			size = 0
 		}
 		return false, s.replyAndMultiline(fmt.Sprintf("+OK %d octets\r\n", size), result.Message.Raw)
 	case "TOP":
@@ -466,7 +469,7 @@ func (s *session) handle(command, argument string) (bool, error) {
 		if err := s.execute("TOP", TopInput{ID: id, Lines: lines}, &result); err != nil {
 			return false, s.operationError()
 		}
-		if result.Message.ID == 0 {
+		if result.Message.ID != id {
 			return false, s.reply("-ERR no such message\r\n")
 		}
 		return false, s.replyAndMultiline("+OK top of message follows\r\n", result.Message.Raw)
@@ -485,7 +488,11 @@ func (s *session) handle(command, argument string) (bool, error) {
 		if len(result.Messages) == 0 || result.Messages[0].ID != id {
 			return false, s.reply("-ERR no such message\r\n")
 		}
-		s.deleted[id] = result.Messages[0].Size
+		deletedSize := result.Messages[0].Size
+		if deletedSize < 0 {
+			deletedSize = 0
+		}
+		s.deleted[id] = deletedSize
 		return false, s.reply("+OK message marked for deletion\r\n")
 	case "RSET":
 		if argument != "" {
@@ -570,7 +577,11 @@ func (s *session) list(argument string, uid bool) error {
 		if uid {
 			return s.reply(fmt.Sprintf("+OK %d %s\r\n", id, safeUID(result.Messages[0].UID)))
 		}
-		return s.reply(fmt.Sprintf("+OK %d %d\r\n", id, result.Messages[0].Size))
+		size := result.Messages[0].Size
+		if size < 0 {
+			size = 0
+		}
+		return s.reply(fmt.Sprintf("+OK %d %d\r\n", id, size))
 	}
 
 	var result MessagesResponse
@@ -579,13 +590,17 @@ func (s *session) list(argument string, uid bool) error {
 	}
 	var lines strings.Builder
 	for _, message := range result.Messages {
-		if s.isDeleted(message.ID) {
+		if message.ID < 1 || s.isDeleted(message.ID) {
 			continue
 		}
 		if uid {
 			fmt.Fprintf(&lines, "%d %s\r\n", message.ID, safeUID(message.UID))
 		} else {
-			fmt.Fprintf(&lines, "%d %d\r\n", message.ID, message.Size)
+			size := message.Size
+			if size < 0 {
+				size = 0
+			}
+			fmt.Fprintf(&lines, "%d %d\r\n", message.ID, size)
 		}
 	}
 	if err := s.reply("+OK\r\n"); err != nil {

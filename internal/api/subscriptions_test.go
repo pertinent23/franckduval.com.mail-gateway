@@ -188,8 +188,81 @@ func TestSendReturnsOnlySuccessResult(t *testing.T) {
 	if response.Code != http.StatusOK || len(result) != 1 || !result["success"] {
 		t.Fatalf("send response status=%d body=%s", response.Code, response.Body.String())
 	}
-	if sender.request.Method != "smtp" || sender.request.Data.To != "recipient@example.test" {
+	if sender.request.Method != "smtp" || len(sender.request.Data.To) != 1 || sender.request.Data.To[0] != "recipient@example.test" {
 		t.Fatalf("sender received request %#v", sender.request)
+	}
+}
+
+// TestSendSupportsCcBccReplyToThreadingAndCustomHeaders checks full email field decoding.
+func TestSendSupportsCcBccReplyToThreadingAndCustomHeaders(t *testing.T) {
+	sender := &testSender{}
+	handler, err := NewRouter(registry.NewRegistry(), sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{
+		"method":"http",
+		"config":{"http":{"tenancy_ocid":"t","user_ocid":"u","region":"eu-frankfurt-1","fingerprint":"f","private_key":"k","compartment_ocid":"c"}},
+		"data":{
+			"from":"Franck <sender@example.test>",
+			"to":["Alice <alice@example.test>","bob@example.test"],
+			"cc":"cc@example.test",
+			"bcc":["bcc1@example.test","bcc2@example.test"],
+			"reply_to":"reply@example.test",
+			"subject":"Full email",
+			"text":"Hello",
+			"date":"2026-12-13T22:00:00Z",
+			"message_id":"<msg-1@example.test>",
+			"in_reply_to":"<parent@example.test>",
+			"references":["<root@example.test>","<parent@example.test>"],
+			"headers":{"X-Custom":"value"}
+		}
+	}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBufferString(body)))
+	if response.Code != http.StatusOK {
+		t.Fatalf("send status = %d body = %s", response.Code, response.Body.String())
+	}
+	data := sender.request.Data
+	if len(data.To) != 2 || len(data.Cc) != 1 || len(data.Bcc) != 2 ||
+		len(data.ReplyTo) != 1 || data.Headers["X-Custom"] != "value" ||
+		len(data.References) != 2 || len(data.InReplyTo) != 1 {
+		t.Fatalf("decoded full message = %#v", data)
+	}
+}
+
+// TestSendForwardsMultipleAttachments verifies base64 attachment decoding on POST /v1/send.
+func TestSendForwardsMultipleAttachments(t *testing.T) {
+	sender := &testSender{}
+	handler, err := NewRouter(registry.NewRegistry(), sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{
+		"method":"http",
+		"config":{"http":{"tenancy_ocid":"t","user_ocid":"u","region":"eu-frankfurt-1","fingerprint":"f","private_key":"k","compartment_ocid":"c"}},
+		"data":{
+			"from":"sender@example.test",
+			"to":"recipient@example.test",
+			"subject":"Attachments",
+			"text":"See attached",
+			"attachments":[
+				{"filename":"one.pdf","content_type":"application/pdf","content":"cGRmLWRhdGE="},
+				{"filename":"two.txt","content":"dGV4dC1kYXRh"}
+			]
+		}
+	}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/send", bytes.NewBufferString(body)))
+	if response.Code != http.StatusOK {
+		t.Fatalf("send status = %d body = %s", response.Code, response.Body.String())
+	}
+	if len(sender.request.Data.Attachments) != 2 ||
+		sender.request.Data.Attachments[0].Filename != "one.pdf" ||
+		string(sender.request.Data.Attachments[0].Content) != "pdf-data" ||
+		sender.request.Data.Attachments[1].Filename != "two.txt" ||
+		string(sender.request.Data.Attachments[1].Content) != "text-data" {
+		t.Fatalf("decoded attachments = %#v", sender.request.Data.Attachments)
 	}
 }
 

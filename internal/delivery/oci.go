@@ -1,9 +1,12 @@
 package delivery
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
+	"net/mail"
+	"strings"
 	"time"
 
 	"github.com/oracle/oci-go-sdk/v65/common"
@@ -27,7 +30,7 @@ func newOCIHTTPClient() *http.Client {
 	transport.TLSHandshakeTimeout = 10 * time.Second
 
 	return &http.Client{
-		Timeout:   30 * time.Second,
+		Timeout:   60 * time.Second,
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -35,8 +38,10 @@ func newOCIHTTPClient() *http.Client {
 	}
 }
 
-// sendOCI submits a single-recipient message through OCI's signed Email Delivery API.
-func sendOCI(ctx context.Context, config OCIConfig, message Message) error {
+// sendOCI submits an outgoing message through OCI's signed Email Delivery API,
+// using SubmitRawEmail when raw MIME, attachments, explicit Date, or explicit Message-ID
+// are present, and SubmitEmail for structured messages otherwise.
+func sendOCI(ctx context.Context, config OCIConfig, prepared preparedMessage) error {
 	var passphrase *string
 	if config.PrivateKeyPassphrase != "" {
 		passphrase = common.String(config.PrivateKeyPassphrase)
@@ -59,25 +64,117 @@ func sendOCI(ctx context.Context, config OCIConfig, message Message) error {
 	client.HTTPClient = ociHTTPClient
 
 	retryPolicy := common.NoRetryPolicy()
+	if requiresOCIRawSubmission(prepared) {
+		rawRequest, err := buildOCIRawEmailRequest(config.CompartmentOCID, prepared, &retryPolicy)
+		if err != nil {
+			return err
+		}
+		if _, err := client.SubmitRawEmail(ctx, rawRequest); err != nil {
+			return fmt.Errorf("submit raw email through OCI Email Delivery: %w", err)
+		}
+		return nil
+	}
+
+	details := buildOCISubmitEmailDetails(config.CompartmentOCID, prepared)
 	_, err = client.SubmitEmail(ctx, emaildataplane.SubmitEmailRequest{
-		SubmitEmailDetails: emaildataplane.SubmitEmailDetails{
-			Sender: &emaildataplane.Sender{
-				SenderAddress: &emaildataplane.EmailAddress{Email: common.String(message.From)},
-				CompartmentId: common.String(config.CompartmentOCID),
-			},
-			Recipients: &emaildataplane.Recipients{
-				To: []emaildataplane.EmailAddress{{Email: common.String(message.To)}},
-			},
-			Subject:  common.String(message.Subject),
-			BodyText: optionalString(message.Text),
-			BodyHtml: optionalString(message.HTML),
-		},
-		RequestMetadata: common.RequestMetadata{RetryPolicy: &retryPolicy},
+		SubmitEmailDetails: details,
+		RequestMetadata:    common.RequestMetadata{RetryPolicy: &retryPolicy},
 	})
 	if err != nil {
 		return fmt.Errorf("submit email through OCI Email Delivery: %w", err)
 	}
 	return nil
+}
+
+// requiresOCIRawSubmission reports whether the message needs SubmitRawEmail (message/rfc822).
+func requiresOCIRawSubmission(prepared preparedMessage) bool {
+	return len(prepared.rawMessage) > 0 ||
+		len(prepared.attachments) > 0 ||
+		prepared.hasExplicitDate ||
+		prepared.hasExplicitMsgID
+}
+
+// buildOCISubmitEmailDetails maps a structured preparedMessage to OCI's SubmitEmailDetails model.
+func buildOCISubmitEmailDetails(compartmentOCID string, prepared preparedMessage) emaildataplane.SubmitEmailDetails {
+	headerFields := make(map[string]string)
+	for key, value := range prepared.headers {
+		headerFields[key] = value
+	}
+	if len(prepared.inReplyTo) > 0 {
+		headerFields["In-Reply-To"] = strings.Join(prepared.inReplyTo, " ")
+	}
+	if len(prepared.references) > 0 {
+		headerFields["References"] = strings.Join(prepared.references, " ")
+	}
+	if len(headerFields) == 0 {
+		headerFields = nil
+	}
+
+	senderAddr := toOCIEmailAddress(prepared.from)
+	return emaildataplane.SubmitEmailDetails{
+		Sender: &emaildataplane.Sender{
+			SenderAddress: &senderAddr,
+			CompartmentId: common.String(compartmentOCID),
+		},
+		Recipients: &emaildataplane.Recipients{
+			To:  toOCIEmailAddresses(prepared.to),
+			Cc:  toOCIEmailAddresses(prepared.cc),
+			Bcc: toOCIEmailAddresses(prepared.bcc),
+		},
+		ReplyTo:      toOCIEmailAddresses(prepared.replyTo),
+		Subject:      common.String(prepared.subject),
+		BodyText:     optionalString(prepared.text),
+		BodyHtml:     optionalString(prepared.html),
+		HeaderFields: headerFields,
+	}
+}
+
+// toOCIEmailAddress converts a stdlib mail.Address (with optional display name) to an OCI EmailAddress.
+func toOCIEmailAddress(addr *mail.Address) emaildataplane.EmailAddress {
+	result := emaildataplane.EmailAddress{
+		Email: common.String(addr.Address),
+	}
+	if addr.Name != "" {
+		result.Name = common.String(addr.Name)
+	}
+	return result
+}
+
+// toOCIEmailAddresses converts a slice of mail.Address values to OCI EmailAddress structs.
+func toOCIEmailAddresses(addresses []*mail.Address) []emaildataplane.EmailAddress {
+	if len(addresses) == 0 {
+		return nil
+	}
+	converted := make([]emaildataplane.EmailAddress, len(addresses))
+	for i, addr := range addresses {
+		converted[i] = toOCIEmailAddress(addr)
+	}
+	return converted
+}
+
+// buildOCIRawEmailRequest serializes prepared as RFC 5322 MIME and wraps it for OCI SubmitRawEmail.
+func buildOCIRawEmailRequest(
+	compartmentOCID string,
+	prepared preparedMessage,
+	retryPolicy *common.RetryPolicy,
+) (emaildataplane.SubmitRawEmailRequest, error) {
+	rawMessage, err := serializePreparedMIME(prepared)
+	if err != nil {
+		return emaildataplane.SubmitRawEmailRequest{}, err
+	}
+	contentLength := int64(len(rawMessage))
+	request := emaildataplane.SubmitRawEmailRequest{
+		ContentType:   emaildataplane.SubmitRawEmailContentTypeRfc822,
+		CompartmentId: common.String(compartmentOCID),
+		Sender:        common.String(prepared.from.Address),
+		Recipients:    append([]string(nil), prepared.envelopeRecipients...),
+		ContentLength: &contentLength,
+		RawMessage:    readSeekCloser{Reader: bytes.NewReader(rawMessage)},
+	}
+	if retryPolicy != nil {
+		request.RequestMetadata = common.RequestMetadata{RetryPolicy: retryPolicy}
+	}
+	return request, nil
 }
 
 // optionalString returns nil for an omitted optional OCI content field.

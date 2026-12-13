@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"sync"
 	"testing"
 
 	"github.com/emersion/go-sasl"
@@ -17,70 +16,6 @@ import (
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/backend"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/registry"
 )
-
-type testSubmissionClient struct {
-	mu           sync.Mutex
-	authEndpoint string
-	authProtocol string
-	authEmail    string
-	authUsername string
-	authPassword string
-	submitURL    string
-	submission   backend.SubmissionRequest
-	response     backend.DeliveryResponse
-	authErr      error
-	submitErr    error
-}
-
-func (client *testSubmissionClient) Authenticate(
-	_ context.Context,
-	endpoint, protocol, email, username, password string,
-) error {
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	client.authEndpoint = endpoint
-	client.authProtocol = protocol
-	client.authEmail = email
-	client.authUsername = username
-	client.authPassword = password
-	return client.authErr
-}
-
-func (client *testSubmissionClient) Submit(
-	_ context.Context,
-	endpoint string,
-	input backend.SubmissionRequest,
-) (backend.DeliveryResponse, error) {
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	client.submitURL = endpoint
-	client.submission = input
-	return client.response, client.submitErr
-}
-
-type testSubmissionSnapshot struct {
-	authEndpoint string
-	authProtocol string
-	authEmail    string
-	authUsername string
-	authPassword string
-	submitURL    string
-	submission   backend.SubmissionRequest
-}
-
-func (client *testSubmissionClient) snapshot() testSubmissionSnapshot {
-	client.mu.Lock()
-	defer client.mu.Unlock()
-	return testSubmissionSnapshot{
-		authEndpoint: client.authEndpoint,
-		authProtocol: client.authProtocol,
-		authEmail:    client.authEmail,
-		authUsername: client.authUsername,
-		authPassword: client.authPassword,
-		submitURL:    client.submitURL,
-		submission:   client.submission,
-	}
-}
 
 // TestSMTPSubmissionAuthenticatesOverSTARTTLSAndRoutesOutgoingMail checks the Gmail submission path.
 func TestSMTPSubmissionAuthenticatesOverSTARTTLSAndRoutesOutgoingMail(t *testing.T) {
@@ -316,12 +251,4 @@ func TestSMTPSubmissionHandlesEmptyInitialLoginIDNRecipientAndSizeErrors(t *test
 	if !errors.As(err, &smtpErr) || smtpErr.Code != 552 {
 		t.Fatalf("Data(ErrDataTooLarge) error = %v, want SMTP 552", err)
 	}
-}
-
-type errReader struct {
-	err error
-}
-
-func (reader errReader) Read([]byte) (int, error) {
-	return 0, reader.err
 }

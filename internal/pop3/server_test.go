@@ -1,9 +1,13 @@
 package pop3
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
@@ -214,5 +218,95 @@ func TestAuthenticationRequiresTLSWhenTLSIsConfigured(t *testing.T) {
 	}
 	if len(service.authArgs) != 0 {
 		t.Fatal("authentication service was called before TLS")
+	}
+}
+
+// TestSTLSResetsPreTLSStateAndSupportsTOP verifies RFC 2595 STLS upgrade and POP3 TOP command handling.
+func TestSTLSResetsPreTLSStateAndSupportsTOP(t *testing.T) {
+	certServer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	serverTLS := certServer.TLS.Clone()
+	serverTLS.NextProtos = nil
+	roots := x509.NewCertPool()
+	roots.AddCert(certServer.Certificate())
+	certServer.Close()
+
+	service := &testService{}
+	matcher := &testMatcher{subscription: &registry.Subscription{
+		AuthURL:    "https://auth.test",
+		MailboxURL: "https://mailbox.test",
+	}}
+	server := NewServer(matcher, service, Config{TLSConfig: serverTLS})
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(listener)
+	}()
+
+	rawConn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	client := &pipeClient{conn: rawConn, reader: bufio.NewReader(rawConn)}
+	if greeting := client.readLine(t); !strings.HasPrefix(greeting, "+OK") {
+		t.Fatalf("greeting = %q", greeting)
+	}
+
+	// Pre-TLS USER state must be discarded after STLS negotiation (RFC 2595 §4).
+	if got := client.command(t, "USER pre-tls@example.test"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("pre-TLS USER = %q", got)
+	}
+	if got := client.command(t, "STLS"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("STLS = %q", got)
+	}
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		RootCAs:    roots,
+		ServerName: "127.0.0.1",
+		MinVersion: tls.VersionTLS12,
+	})
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("STLS handshake failed: %v", err)
+	}
+	tlsClient := &pipeClient{conn: tlsConn, reader: bufio.NewReader(tlsConn)}
+
+	if got := tlsClient.command(t, "PASS secret"); got != "-ERR send USER first" {
+		t.Fatalf("PASS without post-STLS USER = %q, want -ERR send USER first", got)
+	}
+	if got := tlsClient.command(t, "USER user@example.test"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("post-STLS USER = %q", got)
+	}
+	if got := tlsClient.command(t, "PASS secret"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("post-STLS PASS = %q", got)
+	}
+	if got := tlsClient.command(t, "TOP 1 1"); got != "+OK top of message follows" {
+		t.Fatalf("TOP 1 1 = %q", got)
+	}
+	if got := tlsClient.readLine(t); got != "..hello" {
+		t.Fatalf("TOP first line = %q, want ..hello", got)
+	}
+	if got := tlsClient.readLine(t); got != "body" {
+		t.Fatalf("TOP second line = %q, want body", got)
+	}
+	if got := tlsClient.readLine(t); got != "." {
+		t.Fatalf("TOP terminator = %q, want .", got)
+	}
+	if got := tlsClient.command(t, "TOP 99 1"); got != "-ERR no such message" {
+		t.Fatalf("TOP 99 1 = %q, want -ERR no such message", got)
+	}
+	if got := tlsClient.command(t, "QUIT"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("QUIT = %q", got)
+	}
+
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveDone; err != nil {
+		t.Fatalf("Serve() error after Close = %v", err)
 	}
 }

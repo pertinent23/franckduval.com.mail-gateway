@@ -88,14 +88,22 @@ func (session *Session) Select(mailbox string, options *imap.SelectOptions) (*im
 	}
 	session.mailbox = mailbox
 	session.readOnly = options.ReadOnly || response.ReadOnly
+	uidNext := response.UIDNext
+	if uidNext == 0 {
+		uidNext = 1
+	}
+	uidValidity := response.UIDValidity
+	if uidValidity == 0 {
+		uidValidity = 1
+	}
 	return &imap.SelectData{
 		Flags:             response.Flags,
 		PermanentFlags:    response.PermanentFlags,
 		NumMessages:       response.NumMessages,
 		FirstUnseenSeqNum: response.FirstUnseenSeqNum,
 		NumRecent:         response.NumRecent,
-		UIDNext:           response.UIDNext,
-		UIDValidity:       response.UIDValidity,
+		UIDNext:           uidNext,
+		UIDValidity:       uidValidity,
 		ReadOnly:          session.readOnly,
 	}, nil
 }
@@ -163,6 +171,12 @@ func (session *Session) Status(mailbox string, options *imap.StatusOptions) (*im
 	}
 	result := response.toIMAP()
 	result.Mailbox = mailbox
+	if options != nil && options.UIDNext && result.UIDNext == 0 {
+		result.UIDNext = 1
+	}
+	if options != nil && options.UIDValidity && result.UIDValidity == 0 {
+		result.UIDValidity = 1
+	}
 	return result, nil
 }
 
@@ -271,6 +285,9 @@ func (session *Session) Expunge(writer *imapserver.ExpungeWriter, uids *imap.UID
 		return err
 	}
 	for _, sequenceNumber := range response.SequenceNumbers {
+		if sequenceNumber == 0 {
+			continue
+		}
 		if err := writer.WriteExpunge(sequenceNumber); err != nil {
 			return err
 		}

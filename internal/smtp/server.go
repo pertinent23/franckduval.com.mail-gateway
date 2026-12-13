@@ -48,6 +48,7 @@ func NewSubmissionServer(subscriptions SubscriptionLookup, client SubmissionClie
 	})
 }
 
+// newServer configures shared SMTP protocol limits, timeouts, and extensions.
 func newServer(backend smtp.Backend) *smtp.Server {
 	server := smtp.NewServer(backend)
 	server.Domain = "mail-gateway"

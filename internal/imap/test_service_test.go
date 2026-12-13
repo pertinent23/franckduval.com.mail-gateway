@@ -23,6 +23,7 @@ type testService struct {
 	input        any
 	executeErr   error
 	fetchResult  []imapMessage
+	zeroUIDMeta  bool
 }
 
 // Authenticate records credentials and returns the fixture's configured result.
@@ -47,6 +48,7 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 	service.input = input
 	executeErr := service.executeErr
 	fetchMessages := append([]imapMessage(nil), service.fetchResult...)
+	zeroUIDMeta := service.zeroUIDMeta
 	service.mu.Unlock()
 	if executeErr != nil {
 		return executeErr
@@ -55,11 +57,15 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 	case *statusData:
 		messages := uint32(3)
 		result.NumMessages = &messages
-		result.UIDValidity = 12
+		if !zeroUIDMeta {
+			result.UIDValidity = 12
+		}
 	case *selectResponse:
 		result.NumMessages = 1
-		result.UIDValidity = 12
-		result.UIDNext = 2
+		if !zeroUIDMeta {
+			result.UIDValidity = 12
+			result.UIDNext = 2
+		}
 		result.Flags = []imap.Flag{imap.FlagSeen}
 	case *fetchResponse:
 		result.Messages = fetchMessages

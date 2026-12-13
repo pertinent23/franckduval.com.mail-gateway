@@ -203,3 +203,51 @@ func TestInboundSMTPDoesNotAdvertiseAuthentication(t *testing.T) {
 		t.Fatalf("Serve() error after close = %v", err)
 	}
 }
+
+// TestInboundSessionRejectsMalformedRecipientsAndDeduplicatesIDNVariants checks inbound RCPT hardening.
+func TestInboundSessionRejectsMalformedRecipientsAndDeduplicatesIDNVariants(t *testing.T) {
+	client := &testDeliveryClient{response: backend.DeliveryResponse{Accepted: true}}
+	session := &Session{
+		registry: testRegistry{subscription: &registry.Subscription{
+			ID:         "catch-all",
+			InboundURL: "https://subscriber.example.test/inbound",
+		}},
+		client: client,
+	}
+	if err := session.Mail("sender@bücher.example", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, malformed := range []string{"", "no-domain", "@example.test", "user@", "a@b@example.test"} {
+		var smtpErr *smtp.SMTPError
+		if err := session.Rcpt(malformed, nil); !errors.As(err, &smtpErr) || smtpErr.Code != 550 {
+			t.Fatalf("Rcpt(%q) error = %v, want SMTP 550", malformed, err)
+		}
+	}
+	if err := session.Rcpt("Alice@bücher.example", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Rcpt("alice@XN--BCHER-KVA.EXAMPLE", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Data(strings.NewReader("Subject: hi\r\n\r\nbody\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if gotCalls := client.callCount(); gotCalls != 1 {
+		t.Fatalf("Deliver() call count = %d, want 1 deduplicated recipient", gotCalls)
+	}
+	firstID := client.delivery().MessageID
+
+	session.Reset()
+	if err := session.Mail("SENDER@XN--BCHER-KVA.EXAMPLE", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Rcpt("alice@bücher.example", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Data(strings.NewReader("Subject: hi\r\n\r\nbody\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	if retryID := client.delivery().MessageID; retryID != firstID {
+		t.Fatalf("IDN sender retry MessageID = %q, want %q", retryID, firstID)
+	}
+}

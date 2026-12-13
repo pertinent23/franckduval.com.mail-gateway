@@ -26,7 +26,7 @@ func writeMessage(writer *imapserver.FetchWriter, message imapMessage, options *
 		return nil
 	}
 	response := writer.CreateMessage(message.SequenceNumber)
-	if options.UID {
+	if options.UID && message.UID > 0 {
 		response.WriteUID(message.UID)
 	}
 	if options.Flags || (hasNonPeekFetch(options) && message.Flags != nil) {

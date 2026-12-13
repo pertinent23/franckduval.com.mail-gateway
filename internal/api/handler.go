@@ -117,6 +117,7 @@ func writeRegistryError(context *gin.Context, err error) {
 	}
 }
 
+// hasSubscription reports whether subscriptions contains an entry with the given ID.
 func hasSubscription(subscriptions []registry.Subscription, id string) bool {
 	for _, subscription := range subscriptions {
 		if subscription.ID == id {
@@ -145,6 +146,7 @@ func (handler *handler) remove(context *gin.Context) {
 	context.Status(http.StatusNoContent)
 }
 
+// retainCertificateDomains prunes cached TLS domains that are no longer referenced by any subscription.
 func (handler *handler) retainCertificateDomains() {
 	retainer, ok := handler.provisioner.(tlsDomainRetainer)
 	if !ok {
@@ -163,10 +165,10 @@ func (handler *handler) retainCertificateDomains() {
 // send validates and delivers one outgoing email, returning only its success flag.
 func (handler *handler) send(c *gin.Context) {
 	var request delivery.Request
-	if !decodeJSON(c, &request, 1<<20, gin.H{"success": false}) {
+	if !decodeJSON(c, &request, 36<<20, gin.H{"success": false}) {
 		return
 	}
-	sendContext, cancel := context.WithTimeout(c.Request.Context(), 25*time.Second)
+	sendContext, cancel := context.WithTimeout(c.Request.Context(), 60*time.Second)
 	defer cancel()
 	if err := handler.sender.Send(sendContext, request); err != nil {
 		var validationErr *delivery.ValidationError

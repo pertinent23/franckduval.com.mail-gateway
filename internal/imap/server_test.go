@@ -275,3 +275,55 @@ func TestIMAPServerAuthenticatesOverImplicitTLS(t *testing.T) {
 		t.Fatalf("Serve() error after close = %v", err)
 	}
 }
+
+// TestSelectAndStatusNormalizeZeroUIDMetadataToValidNonZeroNumbers ensures strict clients never receive UIDVALIDITY 0.
+func TestSelectAndStatusNormalizeZeroUIDMetadataToValidNonZeroNumbers(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	service := &testService{zeroUIDMeta: true}
+	subscriptions := testRegistry{subscription: &registry.Subscription{
+		ID:         "mailbox",
+		AuthURL:    "https://subscriber.example.test/auth",
+		MailboxURL: "https://subscriber.example.test/mailbox",
+	}}
+	server := NewServer(subscriptions, service, nil)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(listener)
+	}()
+
+	client, err := imapclient.DialInsecure(listener.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.Login("alice@example.test", "secret").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := client.Select("INBOX", nil).Wait()
+	if err != nil {
+		t.Fatalf("Select() with zero subscriber UID metadata failed: %v", err)
+	}
+	if selected.UIDValidity != 1 || selected.UIDNext != 1 {
+		t.Fatalf("Select() UIDValidity=%d UIDNext=%d, want 1 and 1", selected.UIDValidity, selected.UIDNext)
+	}
+	status, err := client.Status("INBOX", &imap.StatusOptions{UIDNext: true, UIDValidity: true}).Wait()
+	if err != nil {
+		t.Fatalf("Status() with zero subscriber UID metadata failed: %v", err)
+	}
+	if status.UIDValidity != 1 || status.UIDNext != 1 {
+		t.Fatalf("Status() UIDValidity=%d UIDNext=%d, want 1 and 1", status.UIDValidity, status.UIDNext)
+	}
+
+	_ = client.Close()
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveDone; err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve() error after close = %v", err)
+	}
+}

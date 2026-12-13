@@ -195,9 +195,23 @@ for sending it onward to external recipients.
 
 ### Outbound email
 
-Send exactly one message to exactly one `to` address. At least one of `text`
-or `html` is required. The gateway does not support CC, BCC, attachments, or
-multiple recipients. The response body contains only a `success` boolean:
+Send one outgoing message with up to 50 total recipients across `to`, `cc`, and
+`bcc` (each accepting either a single address string or an array of strings,
+with optional UTF-8 display names such as `"Alice <alice@example.net>"`).
+
+In structured mode, provide `subject` and at least one of `text` or `html`, plus
+any optional email fields:
+- `reply_to` (string or array of strings)
+- `date` (RFC 3339 or RFC 5322 timestamp; defaults to current UTC time)
+- `message_id`, `in_reply_to`, `references` (RFC 5322 Message-IDs for threading)
+- `headers` (map of custom headers such as `List-Unsubscribe` or `X-*`)
+- `attachments` (array of `{filename, content, content_type, disposition, content_id}` up to 25 MiB total; `disposition` may be `"attachment"` or `"inline"` with `content_id` for embedded HTML images)
+
+Alternatively, pass `raw_message` (base64-encoded RFC 5322 bytes, e.g. from the
+`outbound_url` SMTP submission callback) together with `from` and `to`/`cc`/`bcc`
+to relay a pre-built MIME message unchanged.
+
+The response body contains only a `success` boolean:
 
 - `200 {"success": true}`: accepted by OCI Email Delivery.
 - `400 {"success": false}`: invalid JSON or message/configuration.
@@ -225,11 +239,33 @@ STARTTLS before SMTP authentication, and serializes RFC 5322 messages with
     }
   },
   "data": {
-    "from": "notifications@example.com",
-    "to": "alice@example.net",
+    "from": "Franck Duval <notifications@example.com>",
+    "to": ["Alice <alice@example.net>", "bob@example.net"],
+    "cc": ["team@example.net"],
+    "bcc": ["audit@example.net"],
+    "reply_to": "support@example.com",
     "subject": "Hello",
     "text": "Plain-text content",
-    "html": "<p>HTML content</p>"
+    "html": "<p>HTML content <img src=\"cid:logo@example.com\"></p>",
+    "in_reply_to": "<prev-msg@example.net>",
+    "references": ["<root-msg@example.net>", "<prev-msg@example.net>"],
+    "headers": {
+      "X-Entity-Ref-ID": "order-42"
+    },
+    "attachments": [
+      {
+        "filename": "logo.png",
+        "content_type": "image/png",
+        "disposition": "inline",
+        "content_id": "logo@example.com",
+        "content": "iVBORw0KGgo..."
+      },
+      {
+        "filename": "invoice.pdf",
+        "content_type": "application/pdf",
+        "content": "JVBERi0xLjQK..."
+      }
+    ]
   }
 }
 ```
@@ -237,7 +273,9 @@ STARTTLS before SMTP authentication, and serializes RFC 5322 messages with
 #### OCI HTTP transport
 
 The HTTP transport uses the OCI Email Delivery Submission API and the official
-OCI Go SDK. The SDK signs the request with the API key described by the
+OCI Go SDK (`SubmitEmail` for structured messages without attachments, and
+`SubmitRawEmail` when `attachments`, `raw_message`, `date`, or `message_id` are
+supplied). The SDK signs the request with the API key described by the
 tenancy, user, region, fingerprint, and PEM private key. The `from` address
 must be an approved sender in `compartment_ocid`.
 
@@ -260,7 +298,14 @@ must be an approved sender in `compartment_ocid`.
     "to": "alice@example.net",
     "subject": "Hello",
     "text": "Plain-text content",
-    "html": "<p>HTML content</p>"
+    "html": "<p>HTML content</p>",
+    "attachments": [
+      {
+        "filename": "invoice.pdf",
+        "content_type": "application/pdf",
+        "content": "JVBERi0xLjQK..."
+      }
+    ]
   }
 }
 ```
