@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/registry"
@@ -24,6 +26,13 @@ const (
 	defaultTimeout = 5 * time.Minute
 	tlsTimeout     = 15 * time.Second
 )
+
+var pop3SessionSeq atomic.Uint64
+
+// nextPOP3SessionID returns a monotonically increasing identifier for POP3 connections.
+func nextPOP3SessionID() uint64 {
+	return pop3SessionSeq.Add(1)
+}
 
 // Matcher finds the subscription responsible for a POP3 email address.
 type Matcher interface {
@@ -223,14 +232,29 @@ func (s *Server) serveConn(conn net.Conn) {
 		}
 	}
 
-	session := session{
-		server:    s,
-		conn:      conn,
-		reader:    bufio.NewReader(conn),
-		writer:    bufio.NewWriter(conn),
-		ctx:       ctx,
-		tlsActive: isTLS(conn),
+	var remoteAddr, localAddr string
+	if conn.RemoteAddr() != nil {
+		remoteAddr = conn.RemoteAddr().String()
 	}
+	if conn.LocalAddr() != nil {
+		localAddr = conn.LocalAddr().String()
+	}
+
+	session := session{
+		id:         nextPOP3SessionID(),
+		remoteAddr: remoteAddr,
+		localAddr:  localAddr,
+		server:     s,
+		conn:       conn,
+		reader:     bufio.NewReader(conn),
+		writer:     bufio.NewWriter(conn),
+		ctx:        ctx,
+		tlsActive:  isTLS(conn),
+	}
+	session.logf("connected (local=%q tls=%t)", localAddr, session.tlsActive)
+	defer func() {
+		session.logf("disconnected (user=%q)", session.user)
+	}()
 	if err := session.reply("+OK POP3 server ready\r\n"); err != nil {
 		return
 	}
@@ -249,12 +273,14 @@ func (s *session) run() {
 		line, err := s.readLine()
 		if err != nil {
 			if errors.Is(err, errLineTooLong) {
+				s.lastCmd = "[overlong line]"
 				if s.reply("-ERR command line too long\r\n") != nil {
 					return
 				}
 				continue
 			}
 			if errors.Is(err, errLineTooLongFatal) {
+				s.lastCmd = "[overlong line]"
 				_ = s.reply("-ERR command line too long\r\n")
 				return
 			}
@@ -262,11 +288,13 @@ func (s *session) run() {
 		}
 		command, argument := splitCommand(line)
 		if command == "" {
+			s.lastCmd = "[empty]"
 			if s.reply("-ERR empty command\r\n") != nil {
 				return
 			}
 			continue
 		}
+		s.lastCmd = formatPOP3Command(command, argument)
 		done, err := s.handle(command, argument)
 		if err != nil || done {
 			return
@@ -550,6 +578,7 @@ func (s *session) startTLS(argument string) (bool, error) {
 	s.reader = bufio.NewReader(tlsConn)
 	s.writer = bufio.NewWriter(tlsConn)
 	s.tlsActive = true
+	s.logf("STLS handshake completed")
 	return false, nil
 }
 
@@ -603,10 +632,7 @@ func (s *session) list(argument string, uid bool) error {
 			fmt.Fprintf(&lines, "%d %d\r\n", message.ID, size)
 		}
 	}
-	if err := s.reply("+OK\r\n"); err != nil {
-		return err
-	}
-	return s.multiline([]byte(lines.String()))
+	return s.replyAndMultiline("+OK\r\n", []byte(lines.String()))
 }
 
 // safeUID replaces invalid POP3 unique identifiers with the protocol-safe placeholder.
@@ -648,8 +674,9 @@ func (s *session) operationError() error {
 	return s.reply("-ERR mailbox operation failed\r\n")
 }
 
-// reply writes and flushes a single-line POP3 response.
+// reply writes, flushes, and logs a single-line POP3 response.
 func (s *session) reply(response string) error {
+	s.logExchange(strings.TrimRight(response, "\r\n"))
 	if err := s.conn.SetWriteDeadline(time.Now().Add(s.server.config.WriteTimeout)); err != nil {
 		return err
 	}
@@ -659,8 +686,9 @@ func (s *session) reply(response string) error {
 	return s.writer.Flush()
 }
 
-// replyAndMultiline writes a response followed by one dot-stuffed message.
+// replyAndMultiline writes a response followed by one dot-stuffed block and logs a summary.
 func (s *session) replyAndMultiline(response string, message []byte) error {
+	s.logExchange(fmt.Sprintf("%s (%d bytes multiline)", strings.TrimRight(response, "\r\n"), len(message)))
 	if err := s.conn.SetWriteDeadline(time.Now().Add(s.server.config.WriteTimeout)); err != nil {
 		return err
 	}
@@ -673,15 +701,43 @@ func (s *session) replyAndMultiline(response string, message []byte) error {
 	return s.writer.Flush()
 }
 
-// multiline writes a dot-terminated block and flushes it to the client.
-func (s *session) multiline(data []byte) error {
-	if err := s.conn.SetWriteDeadline(time.Now().Add(s.server.config.WriteTimeout)); err != nil {
-		return err
+// prefix builds the structured session log prefix for POP3 entries.
+func (s *session) prefix() string {
+	switch {
+	case s.id > 0 && s.remoteAddr != "":
+		return fmt.Sprintf("[POP3 #%d %s]", s.id, s.remoteAddr)
+	case s.id > 0:
+		return fmt.Sprintf("[POP3 #%d]", s.id)
+	default:
+		return "[POP3]"
 	}
-	if err := writeDotStuffed(s.writer, data); err != nil {
-		return err
+}
+
+// logf writes one POP3 session log line.
+func (s *session) logf(format string, args ...any) {
+	log.Printf(s.prefix()+" "+format, args...)
+}
+
+// logExchange pairs the most recent client command with the server response in one log entry.
+func (s *session) logExchange(serverReply string) {
+	if s.lastCmd != "" {
+		cmd := s.lastCmd
+		s.lastCmd = ""
+		s.logf("C: %s -> S: %s", cmd, serverReply)
+		return
 	}
-	return s.writer.Flush()
+	s.logf("S: %s", serverReply)
+}
+
+// formatPOP3Command formats a client command for logs while redacting PASS secrets.
+func formatPOP3Command(command, argument string) string {
+	if command == "PASS" {
+		return "PASS [REDACTED]"
+	}
+	if argument == "" {
+		return command
+	}
+	return command + " " + argument
 }
 
 // writeDotStuffed writes each message line with POP3 dot-stuffing applied.

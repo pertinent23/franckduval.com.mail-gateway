@@ -2,15 +2,19 @@ package imapserver
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
@@ -214,8 +218,8 @@ func TestLoginDistinguishesRejectedCredentialsFromBackendFailure(t *testing.T) {
 	}
 }
 
-// TestSearchCriteriaMarshalsAsSnakeCase checks the callback's nested search payload.
-func TestSearchCriteriaMarshalsAsSnakeCase(t *testing.T) {
+// TestSearchCriteriaMarshalsAsSnakeCaseAndOmitsZeroDates checks nested search JSON without 0001-01-01 dates.
+func TestSearchCriteriaMarshalsAsSnakeCaseAndOmitsZeroDates(t *testing.T) {
 	criteria := marshalSearchCriteria(&imap.SearchCriteria{
 		SeqNum:  []imap.SeqSet{imap.SeqSetNum(1, 3)},
 		UID:     []imap.UIDSet{imap.UIDSetNum(9)},
@@ -226,6 +230,15 @@ func TestSearchCriteriaMarshalsAsSnakeCase(t *testing.T) {
 		len(criteria.UID) != 1 || criteria.UID[0] != "9" ||
 		len(criteria.NotFlag) != 1 || criteria.Header[0].Key != "subject" {
 		t.Fatalf("unexpected search payload: %#v", criteria)
+	}
+	encoded, err := json.Marshal(criteria)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "0001-01-01") ||
+		strings.Contains(string(encoded), `"before"`) ||
+		strings.Contains(string(encoded), `"since"`) {
+		t.Fatalf("unset search dates leaked into JSON: %s", encoded)
 	}
 }
 
@@ -388,5 +401,137 @@ func TestSelectAndStatusNormalizeZeroUIDMetadataToValidNonZeroNumbers(t *testing
 	}
 	if err := <-serveDone; err != nil && !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("Serve() error after close = %v", err)
+	}
+}
+
+// TestGmailFolderSyncAndSentAppendSucceedWhenPollFailsAndOptionalFieldsOmitted reproduces Gmail IMAPS sync.
+func TestGmailFolderSyncAndSentAppendSucceedWhenPollFailsAndOptionalFieldsOmitted(t *testing.T) {
+	var logBuf bytes.Buffer
+	originalWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(originalWriter) })
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	lfMessage := []byte("Date: Sun, 13 Dec 2026 20:00:00 +0000\nFrom: contact@franckduval.com\nTo: dest@example.com\nSubject: Envoyé depuis Gmail\n\nBonjour !\n")
+	service := &testService{
+		// Simulate a subscriber that does not implement POLL and returns {"ok": true} (no data) on APPEND.
+		pollErr:    &backend.OperationError{Message: "unsupported operation POLL"},
+		appendErr:  backend.ErrMissingData,
+		searchNums: []uint32{42},
+		// Simulate a subscriber returning UID + raw_message without sequence_number or internal_date.
+		fetchResult: []imapMessage{{
+			UID:   42,
+			Flags: []imap.Flag{imap.FlagSeen},
+			Raw:   lfMessage,
+		}},
+	}
+	subscriptions := testRegistry{subscription: &registry.Subscription{
+		ID:         "gmail-sync",
+		AuthURL:    "https://subscriber.example.test/auth",
+		MailboxURL: "https://subscriber.example.test/mailbox",
+	}}
+	server := NewServer(subscriptions, service, nil)
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- server.Serve(listener)
+	}()
+
+	client, err := imapclient.DialInsecure(listener.Addr().String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.Login("contact@franckduval.com", "secret").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Select("INBOX", nil).Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	// ESEARCH with Count/Min/Max omitted by subscriber must derive Count=1, Min=42, Max=42 (never COUNT 0),
+	// and must not drop the connection when post-command POLL fails.
+	searchData, err := client.UIDSearch(&imap.SearchCriteria{}, &imap.SearchOptions{
+		ReturnCount: true,
+		ReturnMin:   true,
+		ReturnMax:   true,
+		ReturnAll:   true,
+	}).Wait()
+	if err != nil {
+		t.Fatalf("UIDSearch() failed: %v", err)
+	}
+	if searchData.Count != 1 || searchData.Min != 42 || searchData.Max != 42 || len(searchData.AllUIDs()) != 1 {
+		t.Fatalf("unexpected ESEARCH result: %#v", searchData)
+	}
+
+	// UID FETCH with omitted sequence_number and omitted internal_date must return the full message.
+	bodySection := &imap.FetchItemBodySection{Peek: true}
+	fetched, err := client.Fetch(imap.UIDSetNum(42), &imap.FetchOptions{
+		UID:          true,
+		Flags:        true,
+		InternalDate: true,
+		RFC822Size:   true,
+		Envelope:     true,
+		BodySection:  []*imap.FetchItemBodySection{bodySection},
+	}).Collect()
+	if err != nil {
+		t.Fatalf("UID Fetch() failed: %v", err)
+	}
+	if len(fetched) != 1 || fetched[0].UID != 42 || fetched[0].InternalDate.Year() != 2026 ||
+		fetched[0].Envelope == nil || fetched[0].Envelope.Subject != "Envoyé depuis Gmail" {
+		t.Fatalf("unexpected fetched message: %#v", fetched)
+	}
+
+	// APPEND to Sent without explicit timestamp and without APPENDUID data must succeed with valid internal_date.
+	appendCmd := client.Append("Sent", int64(len(lfMessage)), &imap.AppendOptions{
+		Flags: []imap.Flag{imap.FlagSeen},
+	})
+	if _, err := appendCmd.Write(lfMessage); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendCmd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := appendCmd.Wait(); err != nil {
+		t.Fatalf("Append(Sent) failed: %v", err)
+	}
+	service.mu.Lock()
+	appendCount := len(service.appendInputs)
+	var capturedDate time.Time
+	if appendCount == 1 {
+		capturedDate, _ = service.appendInputs[0]["internal_date"].(time.Time)
+	}
+	service.mu.Unlock()
+	if appendCount != 1 || capturedDate.Year() != 2026 {
+		t.Fatalf("APPEND internal_date = %v (count=%d), want year 2026 instead of 0001", capturedDate, appendCount)
+	}
+
+	_ = client.Close()
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-serveDone; err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Serve() error after close = %v", err)
+	}
+
+	logs := logBuf.String()
+	for _, expected := range []string{
+		`C: LOGIN "contact@franckduval.com" [REDACTED] -> S: OK Logged in`,
+		`C: SELECT "INBOX" -> S: OK [READ-WRITE] SELECT completed`,
+		`C: UID SEARCH mailbox="INBOX"`,
+		`C: UID FETCH 42 (`,
+		`C: APPEND "Sent"`,
+	} {
+		if !strings.Contains(logs, expected) {
+			t.Errorf("IMAP logs missing %q:\n%s", expected, logs)
+		}
+	}
+	if strings.Contains(logs, "secret") || strings.Contains(logs, "Bonjour !") {
+		t.Fatalf("IMAP logs leaked credentials or message body:\n%s", logs)
 	}
 }

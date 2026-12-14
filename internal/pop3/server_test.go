@@ -2,9 +2,11 @@ package pop3
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -308,5 +310,50 @@ func TestSTLSResetsPreTLSStateAndSupportsTOP(t *testing.T) {
 	}
 	if err := <-serveDone; err != nil {
 		t.Fatalf("Serve() error after Close = %v", err)
+	}
+}
+
+// TestProtocolLogsRecordCommandsAndResponsesWithoutLeakingPasswords verifies POP3 command logging and redaction.
+func TestProtocolLogsRecordCommandsAndResponsesWithoutLeakingPasswords(t *testing.T) {
+	var logBuf bytes.Buffer
+	originalWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(originalWriter) })
+
+	service := &testService{}
+	server, _ := testServer(service)
+	client := newPipeClient(t, server)
+	defer client.conn.Close()
+
+	if got := client.command(t, "USER user@example.test"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("USER = %q", got)
+	}
+	if got := client.command(t, "PASS top-secret-pop3-pass"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("PASS = %q", got)
+	}
+	if got := client.command(t, "STAT"); got != "+OK 2 30" {
+		t.Fatalf("STAT = %q", got)
+	}
+	if got := client.command(t, "RETR 1"); !strings.HasPrefix(got, "+OK") {
+		t.Fatalf("RETR = %q", got)
+	}
+	for client.readLine(t) != "." {
+	}
+	_ = client.command(t, "QUIT")
+
+	logs := logBuf.String()
+	for _, expected := range []string{
+		"C: USER user@example.test -> S: +OK user accepted",
+		"C: PASS [REDACTED] -> S: +OK authentication successful",
+		"C: STAT -> S: +OK 2 30",
+		"C: RETR 1 -> S: +OK 15 octets",
+		"C: QUIT -> S: +OK goodbye",
+	} {
+		if !strings.Contains(logs, expected) {
+			t.Errorf("POP3 logs missing %q:\n%s", expected, logs)
+		}
+	}
+	if strings.Contains(logs, "top-secret-pop3-pass") || strings.Contains(logs, ".hello") {
+		t.Fatalf("POP3 logs leaked credentials or message body:\n%s", logs)
 	}
 }

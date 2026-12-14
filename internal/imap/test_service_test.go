@@ -22,8 +22,12 @@ type testService struct {
 	operation    string
 	input        any
 	executeErr   error
+	pollErr      error
+	appendErr    error
+	searchNums   []uint32
 	fetchResult  []imapMessage
 	zeroUIDMeta  bool
+	appendInputs []map[string]any
 }
 
 // Authenticate records credentials and returns the fixture's configured result.
@@ -46,10 +50,24 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 	service.email = email
 	service.operation = operation
 	service.input = input
+	if operation == "APPEND" {
+		if mapped, ok := input.(map[string]any); ok {
+			service.appendInputs = append(service.appendInputs, mapped)
+		}
+	}
 	executeErr := service.executeErr
+	pollErr := service.pollErr
+	appendErr := service.appendErr
+	searchNums := append([]uint32(nil), service.searchNums...)
 	fetchMessages := append([]imapMessage(nil), service.fetchResult...)
 	zeroUIDMeta := service.zeroUIDMeta
 	service.mu.Unlock()
+	if operation == "POLL" && pollErr != nil {
+		return pollErr
+	}
+	if operation == "APPEND" && appendErr != nil {
+		return appendErr
+	}
 	if executeErr != nil {
 		return executeErr
 	}
@@ -73,6 +91,8 @@ func (service *testService) Execute(_ context.Context, endpoint, protocol, email
 			result.UIDNext = 2
 		}
 		result.Flags = []imap.Flag{imap.FlagSeen}
+	case *searchResponse:
+		result.Numbers = searchNums
 	case *fetchResponse:
 		result.Messages = fetchMessages
 	}

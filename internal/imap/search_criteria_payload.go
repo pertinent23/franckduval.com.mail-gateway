@@ -7,13 +7,14 @@ import (
 )
 
 // searchCriteriaPayload serializes nested IMAP search criteria for the subscriber.
+// Pointer timestamps ensure unset dates are omitted rather than marshaled as 0001-01-01T00:00:00Z.
 type searchCriteriaPayload struct {
 	SeqNum     []string                   `json:"seq_num,omitempty"`
 	UID        []string                   `json:"uid,omitempty"`
-	Since      time.Time                  `json:"since,omitempty"`
-	Before     time.Time                  `json:"before,omitempty"`
-	SentSince  time.Time                  `json:"sent_since,omitempty"`
-	SentBefore time.Time                  `json:"sent_before,omitempty"`
+	Since      *time.Time                 `json:"since,omitempty"`
+	Before     *time.Time                 `json:"before,omitempty"`
+	SentSince  *time.Time                 `json:"sent_since,omitempty"`
+	SentBefore *time.Time                 `json:"sent_before,omitempty"`
 	Header     []headerSearchPayload      `json:"header,omitempty"`
 	Body       []string                   `json:"body,omitempty"`
 	Text       []string                   `json:"text,omitempty"`
@@ -27,11 +28,20 @@ type searchCriteriaPayload struct {
 
 // marshalSearchCriteria serializes number sets, headers, and recursively nested conditions.
 func marshalSearchCriteria(criteria *imap.SearchCriteria) searchCriteriaPayload {
+	if criteria == nil {
+		return searchCriteriaPayload{}
+	}
 	payload := searchCriteriaPayload{
-		Since: criteria.Since, Before: criteria.Before,
-		SentSince: criteria.SentSince, SentBefore: criteria.SentBefore,
-		Body: criteria.Body, Text: criteria.Text, Flag: criteria.Flag,
-		NotFlag: criteria.NotFlag, Larger: criteria.Larger, Smaller: criteria.Smaller,
+		Since:      optionalTime(criteria.Since),
+		Before:     optionalTime(criteria.Before),
+		SentSince:  optionalTime(criteria.SentSince),
+		SentBefore: optionalTime(criteria.SentBefore),
+		Body:       criteria.Body,
+		Text:       criteria.Text,
+		Flag:       criteria.Flag,
+		NotFlag:    criteria.NotFlag,
+		Larger:     criteria.Larger,
+		Smaller:    criteria.Smaller,
 	}
 	for _, set := range criteria.SeqNum {
 		payload.SeqNum = append(payload.SeqNum, set.String())
@@ -52,4 +62,13 @@ func marshalSearchCriteria(criteria *imap.SearchCriteria) searchCriteriaPayload 
 		})
 	}
 	return payload
+}
+
+// optionalTime returns nil when value is the zero time so JSON omitempty omits it.
+func optionalTime(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	copied := value.UTC()
+	return &copied
 }

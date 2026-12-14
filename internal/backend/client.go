@@ -16,6 +16,9 @@ import (
 // ErrUnauthorized means the subscriber explicitly rejected authentication credentials.
 var ErrUnauthorized = errors.New("credentials rejected")
 
+// ErrMissingData means the subscriber returned ok=true without a data object.
+var ErrMissingData = errors.New("subscriber response is missing data")
+
 // Client calls subscriber authentication, mailbox, and mail-delivery APIs.
 type Client struct {
 	http *http.Client
@@ -98,7 +101,7 @@ func (client *Client) Execute(ctx context.Context, endpoint, protocol, email, op
 		return nil
 	}
 	if len(response.Data) == 0 || string(response.Data) == "null" {
-		return errors.New("subscriber response is missing data")
+		return ErrMissingData
 	}
 	if err := json.Unmarshal(response.Data, output); err != nil {
 		return fmt.Errorf("decode subscriber response: %w", err)

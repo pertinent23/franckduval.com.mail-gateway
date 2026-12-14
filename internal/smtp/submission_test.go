@@ -1,14 +1,17 @@
 package smtpserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/emersion/go-sasl"
@@ -260,8 +263,16 @@ func TestSMTPSubmissionHandlesEmptyInitialLoginIDNRecipientAndSizeErrors(t *test
 	}
 
 	// ErrDataTooLarge from go-smtp's wire reader must map to permanent 552, not temporary 451.
+	var logBuf bytes.Buffer
+	originalWriter := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(originalWriter) })
+
 	err = session.Data(errReader{err: smtp.ErrDataTooLarge})
 	if !errors.As(err, &smtpErr) || smtpErr.Code != 552 {
 		t.Fatalf("Data(ErrDataTooLarge) error = %v, want SMTP 552", err)
+	}
+	if !strings.Contains(logBuf.String(), "S: 552 5.3.4 message exceeds size limit") {
+		t.Fatalf("SMTP logs missing 552 response:\n%s", logBuf.String())
 	}
 }

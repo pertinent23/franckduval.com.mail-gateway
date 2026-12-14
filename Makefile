@@ -2,7 +2,7 @@ GO ?= go
 DOCKER ?= docker
 BINARY ?= bin/mail-gateway
 
-IMAGE ?= ghcr.io/pertinent23/franckduval.com.mail-gateway:v0.2
+IMAGE ?= ghcr.io/pertinent23/franckduval.com.mail-gateway:v0.3
 LOCAL_IMAGE ?= mail-gateway:local
 PLATFORM ?= linux/arm64
 BUILDER ?= mail-gateway-builder
