@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/delivery"
+	"github.com/pertinent23/franckduval.com.mail-gateway/internal/observer"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/registry"
 )
 
@@ -18,6 +19,7 @@ type handler struct {
 	registry    subscriptionRegistry
 	sender      delivery.Sender
 	provisioner TLSCertificateProvisioner
+	observers   ObserverAPI
 }
 
 // list serializes the current subscriptions as JSON.
@@ -181,4 +183,101 @@ func (handler *handler) send(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true})
+}
+
+func (handler *handler) listObservers(c *gin.Context) {
+	c.JSON(http.StatusOK, handler.observers.List())
+}
+
+func (handler *handler) registerObserver(c *gin.Context) {
+	var request observer.Observer
+	if !decodeJSON(c, &request, 64<<10, gin.H{"error": "invalid JSON request"}) {
+		return
+	}
+	request.State = ""
+	request.StateMessage = ""
+	request.UpdatedAt = time.Time{}
+	request.Cursors = nil
+	if err := handler.observers.Register(request); err != nil {
+		writeObserverError(c, err)
+		return
+	}
+	created, err := handler.observers.Get(request.ID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "load observer"})
+		return
+	}
+	c.JSON(http.StatusCreated, created)
+}
+
+func (handler *handler) getObserver(c *gin.Context) {
+	current, err := handler.observers.Get(c.Param("id"))
+	if err != nil {
+		writeObserverError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, current)
+}
+
+func (handler *handler) removeObserver(c *gin.Context) {
+	if err := handler.observers.Remove(c.Param("id")); err != nil {
+		writeObserverError(c, err)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (handler *handler) updateObserverCredentials(c *gin.Context) {
+	var credentials observer.Credentials
+	if !decodeJSON(c, &credentials, 16<<10, gin.H{"error": "invalid JSON request"}) {
+		return
+	}
+	updateContext, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
+	defer cancel()
+	if err := handler.observers.UpdateCredentials(updateContext, c.Param("id"), credentials); err != nil {
+		writeObserverError(c, err)
+		return
+	}
+	current, err := handler.observers.Get(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "load observer"})
+		return
+	}
+	c.JSON(http.StatusOK, current)
+}
+
+func (handler *handler) submitObserverRequest(c *gin.Context) {
+	var request observer.OperationRequest
+	if !decodeJSON(c, &request, 16<<10, gin.H{"error": "invalid JSON request"}) {
+		return
+	}
+	if err := handler.observers.Submit(c.Param("id"), request); err != nil {
+		writeObserverError(c, err)
+		return
+	}
+	c.JSON(http.StatusAccepted, gin.H{
+		"accepted":   true,
+		"request_id": request.RequestID,
+	})
+}
+
+func writeObserverError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, observer.ErrNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+	case errors.Is(err, observer.ErrExists):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case errors.Is(err, observer.ErrCredentialsRejected):
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "mailbox credentials rejected"})
+	case strings.Contains(err.Error(), "observer is not active"):
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+	case strings.Contains(err.Error(), "required"),
+		strings.Contains(err.Error(), "must be"),
+		strings.Contains(err.Error(), "provide exactly one"),
+		strings.Contains(err.Error(), "between"):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	default:
+		log.Printf("observer operation failed: %v", err)
+		c.JSON(http.StatusBadGateway, gin.H{"error": "observer operation failed"})
+	}
 }

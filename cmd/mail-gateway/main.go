@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -23,6 +24,7 @@ import (
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/backend"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/delivery"
 	imapgateway "github.com/pertinent23/franckduval.com.mail-gateway/internal/imap"
+	mailobserver "github.com/pertinent23/franckduval.com.mail-gateway/internal/observer"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/pop3"
 	"github.com/pertinent23/franckduval.com.mail-gateway/internal/registry"
 	smtpserver "github.com/pertinent23/franckduval.com.mail-gateway/internal/smtp"
@@ -59,6 +61,19 @@ func run() error {
 	subscriptions, err := registry.Load(subscriptionsPath)
 	if err != nil {
 		return fmt.Errorf("load subscriptions: %w", err)
+	}
+	observerKey, err := loadObserverEncryptionKey(os.Getenv("OBSERVER_CREDENTIALS_KEY"))
+	if err != nil {
+		return err
+	}
+	observersPath := env("OBSERVERS_FILE", "observers.json")
+	observerRegistry, err := mailobserver.NewRegistry(observersPath, observerKey)
+	if err != nil {
+		return fmt.Errorf("load observers: %w", err)
+	}
+	observerManager, err := mailobserver.NewManager(observerRegistry, mailobserver.NewNetworkConnector(), 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("initialize observer manager: %w", err)
 	}
 
 	var certificateManager *autotls.Manager
@@ -125,7 +140,12 @@ func run() error {
 	if certificateManager != nil {
 		tlsProvisioner = certificateManager
 	}
-	apiHandler, err := api.NewRouterWithTLSProvisioner(subscriptions, delivery.Service{}, tlsProvisioner)
+	apiHandler, err := api.NewRouterWithServices(
+		subscriptions,
+		mailobserver.RoutingSender{Observers: observerManager, Fallback: delivery.Service{}},
+		tlsProvisioner,
+		observerManager,
+	)
 	if err != nil {
 		return err
 	}
@@ -217,6 +237,7 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	observerManager.Start(ctx)
 	if certificateManager != nil {
 		go certificateManager.RunRenewal(ctx)
 	}
@@ -241,6 +262,7 @@ func run() error {
 
 	shutdownContext, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	observerManager.Close()
 
 	var shutdownGroup sync.WaitGroup
 	shutdownGroup.Add(5)
@@ -277,6 +299,18 @@ func run() error {
 	shutdownGroup.Wait()
 	closeListeners(listeners)
 	return fatalErr
+}
+
+func loadObserverEncryptionKey(raw string) ([]byte, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	key, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("OBSERVER_CREDENTIALS_KEY must be base64-encoded 32-byte key material")
+	}
+	return key, nil
 }
 
 // runHealthcheck probes the local HTTP API /healthz endpoint for Docker/Swarm health monitoring.
